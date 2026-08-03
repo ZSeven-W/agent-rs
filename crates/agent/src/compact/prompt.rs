@@ -85,6 +85,10 @@ context window. Produce TWO blocks, in order:
   so far. Written so a fresh assistant could pick up exactly where the
   previous one left off.
 - Preserve every action item, intent, constraint, and discovered fact.
+- Directives the USER issued — scope limits ('only search in X'),
+  forbidden areas ('don't touch Y'), style or process requirements —
+  MUST be restated verbatim under a 'Standing user constraints:' line;
+  they remain binding after the summary replaces the raw messages.
 - 200-1500 words. Shorter is better as long as nothing critical is
   dropped.
 - Begin with one sentence stating the OVERALL goal of the session.
