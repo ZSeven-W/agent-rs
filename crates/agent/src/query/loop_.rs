@@ -740,6 +740,7 @@ async fn drive(
     // messages that no longer exist), so it resets to `None` and the next
     // provider turn re-calibrates.
     let mut prompt_calibration: Option<(u32, u32)> = None;
+    let mut loop_guard = ToolLoopGuard::default();
 
     loop {
         if abort.is_aborted() {
@@ -969,6 +970,18 @@ async fn drive(
             break;
         };
 
+        // Loop-guard signature, part 1: the requested calls (name + input;
+        // ids are excluded — they differ every iteration by construction).
+        // Finished with the results below, once they exist.
+        let mut iteration_hasher = std::collections::hash_map::DefaultHasher::new();
+        {
+            use std::hash::Hash;
+            for tu in &pending_tool_uses {
+                tu.name.hash(&mut iteration_hasher);
+                tu.input.to_string().hash(&mut iteration_hasher);
+            }
+        }
+
         // ----- ToolDispatch phase: permission + BeforeToolUse hooks -----
         let mut surviving = Vec::with_capacity(pending_tool_uses.len());
         let mut tool_results: Vec<(String, bool, serde_json::Value)> = Vec::new();
@@ -1190,6 +1203,20 @@ async fn drive(
             tool_results.push((id, false, serde_json::json!({ "error": "[interrupted]" })));
         }
 
+        // Loop-guard signature, part 2: the results. Sorted before hashing so
+        // completion-order jitter between concurrent tools of two otherwise
+        // identical iterations cannot mask a repeat.
+        let repeat_streak = {
+            use std::hash::{Hash, Hasher as _};
+            let mut result_keys: Vec<String> = tool_results
+                .iter()
+                .map(|(_, ok, output)| format!("{ok}:{output}"))
+                .collect();
+            result_keys.sort_unstable();
+            result_keys.hash(&mut iteration_hasher);
+            loop_guard.observe(iteration_hasher.finish())
+        };
+
         // ----- YieldingResult phase: feed tool_results back to provider -----
         let allow_images = qloop.provider.capabilities().tool_result_images;
         let next_user = Message::User {
@@ -1226,6 +1253,41 @@ async fn drive(
         // above; stop here instead of streaming another turn into the void.
         if terminate {
             return;
+        }
+
+        // ----- Loop guard -----
+        // The store is well-formed here (every tool_use has its result), so
+        // both actions below are safe. Abort outranks the warn: by the time
+        // the hard streak is reached the model has already ignored the nudge.
+        if repeat_streak >= LOOP_GUARD_ABORT_STREAK {
+            let mut data = final_result.clone();
+            data.stop_reason = Some("tool_loop".into());
+            let _ = tx.unbounded_send(Ok(Event::Result { data }));
+            let _ = tx.unbounded_send(Err(AgentError::other(format!(
+                "tool-call loop detected: the model repeated the identical tool call(s) with \
+                 identical results {} times in a row — stopping the turn",
+                repeat_streak + 1
+            ))));
+            return;
+        }
+        if repeat_streak == LOOP_GUARD_WARN_STREAK {
+            let _ = tx.unbounded_send(Ok(Event::Notice {
+                code: "agent.loop.repeat".into(),
+                message: format!(
+                    "identical tool call repeated {} times — nudging the model to change approach",
+                    repeat_streak + 1
+                ),
+            }));
+            let nudge = Message::User {
+                header: child_header(&qloop.store),
+                content: vec![ContentBlock::Text {
+                    text: LOOP_GUARD_WARNING.into(),
+                }],
+            };
+            if let Err(e) = push(&qloop.store, nudge) {
+                let _ = tx.unbounded_send(Err(e));
+                return;
+            }
         }
 
         // After tool dispatch, the provider needs another turn to
@@ -1704,6 +1766,46 @@ fn forward_tool_result(
 /// skip — replacing 1 message with a boundary + summary pair is a net
 /// loss in both message count and tokens.
 const MIN_PARTIAL_COMPACT_TARGET: usize = 2;
+
+/// After this many consecutive iterations whose tool calls AND results were
+/// all byte-identical (3rd identical iteration), inject a user-visible nudge
+/// telling the model to change approach — small models can degenerate into
+/// replaying the same call verbatim, burning iterations without progress.
+const LOOP_GUARD_WARN_STREAK: u32 = 2;
+
+/// Hard stop: at this streak (6th identical iteration) the turn is aborted
+/// with an explicit error instead of looping until `max_iterations` (which
+/// defaults to unbounded) or the user interrupts.
+const LOOP_GUARD_ABORT_STREAK: u32 = 5;
+
+/// The nudge injected into the transcript when [`LOOP_GUARD_WARN_STREAK`]
+/// trips. A `User` message (not `System`) because provider renderers skip
+/// `System` entries — the model must actually see this.
+const LOOP_GUARD_WARNING: &str = "<system-reminder>Loop guard: your last several tool calls were \
+    IDENTICAL and returned IDENTICAL results. Repeating the same call again will not yield new \
+    information. Change your approach — use a different tool or different arguments — or stop \
+    and report what you found (or what is blocking you) to the user.</system-reminder>";
+
+/// Detects consecutive iterations with identical (tool calls, results)
+/// signatures. `observe` returns how many consecutive PRIOR iterations shared
+/// the given signature (0 on first sight or any change).
+#[derive(Default)]
+struct ToolLoopGuard {
+    last_sig: Option<u64>,
+    streak: u32,
+}
+
+impl ToolLoopGuard {
+    fn observe(&mut self, sig: u64) -> u32 {
+        if self.last_sig == Some(sig) {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.last_sig = Some(sig);
+            self.streak = 0;
+        }
+        self.streak
+    }
+}
 
 /// Returns whether the store was rewritten (microcompact or LLM compaction) so
 /// the caller can invalidate any estimate calibration keyed to the old store.
@@ -3185,6 +3287,164 @@ mod tests {
             )
         });
         assert!(has_boundary, "store should carry the compact boundary");
+    }
+
+    #[test]
+    fn tool_loop_guard_counts_consecutive_identical_signatures() {
+        let mut g = ToolLoopGuard::default();
+        assert_eq!(g.observe(1), 0);
+        assert_eq!(g.observe(1), 1);
+        assert_eq!(g.observe(1), 2);
+        // A different signature resets the streak.
+        assert_eq!(g.observe(2), 0);
+        assert_eq!(g.observe(1), 0);
+        assert_eq!(g.observe(1), 1);
+    }
+
+    /// Scripts the provider to request the SAME tool call (same name + input,
+    /// fresh ids) every turn. The echo tool returns the identical result each
+    /// time, so the guard must nudge at the 3rd identical iteration and abort
+    /// the turn at the 6th instead of looping to `max_iterations` (unbounded
+    /// by default) — the observed deepseek failure mode: 137 identical greps
+    /// until the user pressed Esc.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tool_loop_guard_nudges_then_aborts_identical_iterations() {
+        let same_call = |id: &str| {
+            vec![
+                Event::ToolUse {
+                    id: id.into(),
+                    name: "calc".into(),
+                    input: serde_json::json!({"q": "same"}),
+                },
+                Event::Result {
+                    data: ResultData {
+                        stop_reason: Some("tool_use".into()),
+                        ..Default::default()
+                    },
+                },
+            ]
+        };
+        // More scripted turns than the guard allows — the abort must fire
+        // before the script runs dry.
+        let turns: Vec<Vec<Event>> = (0..10).map(|i| same_call(&format!("t{i}"))).collect();
+        let provider = Arc::new(MockProvider::with_turns(turns));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let qloop = QueryLoop::builder(provider, "m")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .tools(echo_registry("calc", calls.clone()))
+            .build();
+        let store = qloop.store.clone();
+
+        let mut stream = qloop.run("go", AbortController::new()).await.unwrap();
+        let mut events = Vec::new();
+        let mut err = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(e) => events.push(e),
+                Err(e) => err = Some(e),
+            }
+        }
+
+        // 6th identical iteration → hard abort with a distinct error.
+        let err = err.expect("loop guard must terminate the turn with an error");
+        assert!(
+            err.to_string().contains("tool-call loop detected"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            6,
+            "the guard stops after the 6th identical call, not at the script's end"
+        );
+        // The 3rd identical iteration emitted the nudge notice…
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice { code, .. } if code == "agent.loop.repeat"
+            )),
+            "expected the agent.loop.repeat notice, got {events:?}"
+        );
+        // …and injected the loop-guard reminder into the transcript, where
+        // the model can actually see it.
+        let has_nudge = store.lock().unwrap().iter().any(|m| {
+            matches!(
+                m,
+                Message::User { content, .. } if content.iter().any(|b| matches!(
+                    b,
+                    ContentBlock::Text { text } if text.contains("Loop guard")
+                ))
+            )
+        });
+        assert!(has_nudge, "loop-guard nudge must be in the store");
+        // The terminal Result carries the distinguishing stop reason.
+        let stop = events.iter().rev().find_map(|e| match e {
+            Event::Result { data } => data.stop_reason.clone(),
+            _ => None,
+        });
+        assert_eq!(stop.as_deref(), Some("tool_loop"));
+    }
+
+    /// Alternating between two different calls must never trip the guard —
+    /// only *consecutive identical* iterations count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tool_loop_guard_ignores_alternating_calls() {
+        let call = |id: &str, q: &str, last: bool| {
+            vec![
+                Event::ToolUse {
+                    id: id.into(),
+                    name: "calc".into(),
+                    input: serde_json::json!({ "q": q }),
+                },
+                Event::Result {
+                    data: ResultData {
+                        stop_reason: Some(if last { "end_turn" } else { "tool_use" }.into()),
+                        ..Default::default()
+                    },
+                },
+            ]
+        };
+        let mut turns: Vec<Vec<Event>> = Vec::new();
+        for i in 0..8 {
+            let q = if i % 2 == 0 { "a" } else { "b" };
+            turns.push(call(&format!("t{i}"), q, false));
+        }
+        turns.push(vec![
+            Event::TextDelta { delta: "ok".into() },
+            Event::Result {
+                data: ResultData {
+                    stop_reason: Some("end_turn".into()),
+                    ..Default::default()
+                },
+            },
+        ]);
+        let provider = Arc::new(MockProvider::with_turns(turns));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let qloop = QueryLoop::builder(provider, "m")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .tools(echo_registry("calc", calls.clone()))
+            .build();
+
+        let mut stream = qloop.run("go", AbortController::new()).await.unwrap();
+        let mut saw_err = false;
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(e) => events.push(e),
+                Err(_) => saw_err = true,
+            }
+        }
+        assert!(!saw_err, "alternating calls must not trip the loop guard");
+        assert_eq!(calls.load(Ordering::SeqCst), 8, "all scripted calls ran");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Notice { code, .. } if code == "agent.loop.repeat")),
+            "no nudge for non-identical iterations"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
