@@ -730,11 +730,15 @@ async fn drive(
     // Fixed per-request overhead the message-store token estimate omits: the
     // system prompt and the serialized tool schemas. Constant across iterations.
     let overhead_tokens = estimate_prompt_overhead(qloop.system.as_deref(), &tool_defs);
-    // Delta calibration for the output clamp: `(actual_prompt, msg_estimate)`
-    // from the previous request. The store only grows within a turn, so
-    // `actual_prev + (msg_estimate_now - msg_estimate_prev)` predicts the
-    // current prompt accurately — it folds in the true system/tool overhead the
-    // provider counted rather than trusting our estimate of it.
+    // Delta calibration for the output clamp AND the reactive auto-compact
+    // decision: `(actual_prompt, msg_estimate)` from the previous request.
+    // While the store only grows, `msg_estimate_now + (actual_prev -
+    // est_prev)` predicts the current prompt accurately — it folds in the
+    // true system/tool overhead and estimator bias the provider counted
+    // rather than trusting our estimate of them. A compaction rewrites the
+    // store and invalidates the pairing (the per-message bias belonged to
+    // messages that no longer exist), so it resets to `None` and the next
+    // provider turn re-calibrates.
     let mut prompt_calibration: Option<(u32, u32)> = None;
 
     loop {
@@ -788,14 +792,35 @@ async fn drive(
         }
 
         // ----- Reactive auto-compaction (Q-δ) -----
-        // Before each streaming turn, evaluate whether the cumulative
-        // token estimate of the current MessageStore has crossed the
-        // auto-compact threshold. On hit, run a full hook-instrumented
-        // compaction in-place and continue with the rewritten store.
+        // Before each streaming turn, evaluate whether the CALIBRATED
+        // occupancy of the current MessageStore has crossed the auto-compact
+        // threshold. The raw store estimate omits the system prompt, tool
+        // schemas, and any estimator bias — exactly the numbers the output
+        // clamp below folds in — so the decision uses the same calibration
+        // offset; otherwise the clamp can squeeze `max_tokens` to the floor
+        // (truncating tool calls mid-JSON) while compaction still believes
+        // there is room. On hit, run a full hook-instrumented compaction
+        // in-place and continue with the rewritten store.
         if qloop.auto_compact_enabled {
-            if let Err(e) = maybe_auto_compact(&qloop, &compact_state, &abort, &tx).await {
-                let _ = tx.unbounded_send(Err(e));
-                return;
+            let est_offset = match prompt_calibration {
+                Some((actual_prev, est_prev)) => i64::from(actual_prev) - i64::from(est_prev),
+                None => i64::from(overhead_tokens),
+            };
+            match maybe_auto_compact(&qloop, &compact_state, &abort, &tx, est_offset).await {
+                Ok(rewrote) => {
+                    // The pairing (actual, estimate) described the pre-compact
+                    // store; applied to the rewritten one it would pin the
+                    // prompt estimate at the old, huge value and clamp output
+                    // to the minimum forever. Drop it and re-calibrate on the
+                    // next provider-reported Usage.
+                    if rewrote {
+                        prompt_calibration = None;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.unbounded_send(Err(e));
+                    return;
+                }
             }
         }
 
@@ -825,9 +850,10 @@ async fn drive(
             .map(estimate_tokens)
             .fold(0, u32::saturating_add);
         let prompt_estimate = match prompt_calibration {
-            Some((actual_prev, est_prev)) => {
-                actual_prev.saturating_add(msg_estimate.saturating_sub(est_prev))
-            }
+            Some((actual_prev, est_prev)) => calibrated_prompt_estimate(
+                msg_estimate,
+                i64::from(actual_prev) - i64::from(est_prev),
+            ),
             None => msg_estimate.saturating_add(overhead_tokens),
         };
         let effective_output = clamp_output_to_window(
@@ -1249,6 +1275,18 @@ fn estimate_prompt_overhead(system: Option<&str>, tools: &[ToolDefinition]) -> u
     sys.saturating_add((tool_bytes as u32) / 4)
 }
 
+/// Apply the delta-calibration `offset` to a store-only token estimate.
+///
+/// `offset` is the provider-reported actual prompt minus our estimate taken at
+/// the same instant (so it captures the system prompt, tool schemas, and any
+/// per-message estimator bias), or the estimated fixed overhead when no
+/// provider count has been seen yet. Signed: an estimator that OVER-counts
+/// (e.g. base64 images at bytes/4) yields a negative offset, which must pull
+/// the estimate down, not saturate away.
+fn calibrated_prompt_estimate(msg_estimate: u32, offset: i64) -> u32 {
+    u32::try_from((i64::from(msg_estimate) + offset).max(0)).unwrap_or(u32::MAX)
+}
+
 /// Shrink a request's completion budget so `prompt + max_tokens` fits inside the
 /// context `window`. `configured` is the static per-model output ceiling;
 /// `prompt` is the (calibrated) current occupancy. Returns the room left after a
@@ -1667,36 +1705,47 @@ fn forward_tool_result(
 /// loss in both message count and tokens.
 const MIN_PARTIAL_COMPACT_TARGET: usize = 2;
 
+/// Returns whether the store was rewritten (microcompact or LLM compaction) so
+/// the caller can invalidate any estimate calibration keyed to the old store.
+///
+/// `est_offset` is the caller's prompt-estimate calibration (see
+/// [`calibrated_prompt_estimate`]): every threshold comparison here uses the
+/// calibrated occupancy, keeping this decision consistent with the output
+/// clamp — the raw store estimate omits the system prompt, tool schemas, and
+/// estimator bias, and an under-count here lets the clamp squeeze completions
+/// to the floor before compaction ever fires.
 async fn maybe_auto_compact(
     qloop: &QueryLoop,
     state: &Arc<Mutex<AutoCompactState>>,
     abort: &AbortController,
     tx: &mpsc::UnboundedSender<Result<Event, AgentError>>,
-) -> Result<(), AgentError> {
+    est_offset: i64,
+) -> Result<bool, AgentError> {
     // Snapshot once — we want a stable view of the store for token
     // accounting AND for the compaction request itself.
     let snapshot = snapshot(&qloop.store)?;
     if snapshot.len() < 2 {
-        return Ok(());
+        return Ok(false);
     }
 
     // Auto-compaction uses EarliestHalf, which compacts `len/2`
     // messages. Skip when that would be fewer than the minimum.
     let target_count = snapshot.len() / 2;
     if target_count < MIN_PARTIAL_COMPACT_TARGET {
-        return Ok(());
+        return Ok(false);
     }
 
     let current_tokens: u32 = snapshot
         .iter()
         .map(estimate_tokens)
         .fold(0u32, u32::saturating_add);
+    let occupancy = calibrated_prompt_estimate(current_tokens, est_offset);
 
     let decision = {
         let s = state
             .lock()
             .map_err(|_| AgentError::other("compact state lock poisoned"))?;
-        s.evaluate(current_tokens, qloop.model_max_tokens)
+        s.evaluate(occupancy, qloop.model_max_tokens)
     };
 
     // ----- Ladder step ①: microcompact (no LLM call) -----
@@ -1707,8 +1756,9 @@ async fn maybe_auto_compact(
     // this turn. Deliberately NOT recorded as success/failure: the
     // circuit breaker tracks LLM compaction attempts only.
     let mut snapshot = snapshot;
+    let mut rewrote = false;
     if qloop.microcompact_enabled
-        && current_tokens >= crate::compact::warning_threshold(qloop.model_max_tokens)
+        && occupancy >= crate::compact::warning_threshold(qloop.model_max_tokens)
     {
         let threshold = crate::compact::auto_compact_threshold(qloop.model_max_tokens);
         let (mc, new_total, new_snapshot) = {
@@ -1733,14 +1783,15 @@ async fn maybe_auto_compact(
                 ),
             }));
             snapshot = new_snapshot;
-            if new_total < threshold {
-                return Ok(());
+            rewrote = true;
+            if calibrated_prompt_estimate(new_total, est_offset) < threshold {
+                return Ok(true);
             }
         }
     }
 
     if !decision.should_compact {
-        return Ok(());
+        return Ok(rewrote);
     }
     // Defense in depth: evaluate() should already have masked these,
     // but guard against future refactors changing the surface.
@@ -1748,7 +1799,7 @@ async fn maybe_auto_compact(
         decision.reason,
         AutoCompactReason::CircuitBreakerOpen { .. } | AutoCompactReason::NoProgress
     ) {
-        return Ok(());
+        return Ok(rewrote);
     }
 
     // Run the compaction. `EarliestHalf` keeps the recent half — vital
@@ -1788,11 +1839,15 @@ async fn maybe_auto_compact(
                     .lock()
                     .map_err(|_| AgentError::other("compact state lock poisoned"))?;
                 s.record_success();
-                // No-progress detection: if the post-compact total is
-                // still ≥ threshold, latch the flag so we don't
-                // oscillate. The user can clear it via
-                // [`AutoCompactState::reset_no_progress`].
-                if new_total >= auto_threshold {
+                // No-progress detection: if the post-compact CALIBRATED
+                // occupancy is still ≥ threshold, latch the flag so we
+                // don't oscillate. The user can clear it via
+                // [`AutoCompactState::reset_no_progress`]. The offset is
+                // slightly stale for the rewritten store (its per-message
+                // bias belonged to replaced messages), erring toward
+                // latching — the safe direction, since the alternative is
+                // looping useless compactions.
+                if calibrated_prompt_estimate(new_total, est_offset) >= auto_threshold {
                     s.record_no_progress();
                 }
             }
@@ -1822,7 +1877,7 @@ async fn maybe_auto_compact(
                     result.replaced_uuids.len()
                 ),
             }));
-            Ok(())
+            Ok(true)
         }
         Err(CompactError::Aborted) => {
             // Distinguish outer abort vs. PreCompact hook block. The
@@ -1840,7 +1895,7 @@ async fn maybe_auto_compact(
                     code: "agent.compact.blocked".into(),
                     message: "PreCompact hook blocked auto-compaction".into(),
                 }));
-                Ok(())
+                Ok(rewrote)
             }
         }
         Err(other) => {
@@ -1851,7 +1906,7 @@ async fn maybe_auto_compact(
                 code: "agent.compact.failed".into(),
                 message: other.to_string(),
             }));
-            Ok(())
+            Ok(rewrote)
         }
     }
 }
@@ -3036,6 +3091,100 @@ mod tests {
         );
         // Final assistant reply.
         assert!(matches!(snap[7], Message::Assistant { .. }));
+    }
+
+    #[test]
+    fn calibrated_prompt_estimate_applies_signed_offset() {
+        // Positive offset (estimator under-counts): pulled up.
+        assert_eq!(calibrated_prompt_estimate(1_000, 500), 1_500);
+        // Negative offset (estimator over-counts, e.g. base64 images):
+        // pulled down instead of saturating away.
+        assert_eq!(calibrated_prompt_estimate(1_000, -400), 600);
+        // Never below zero.
+        assert_eq!(calibrated_prompt_estimate(100, -1_000), 0);
+        // Never above u32::MAX.
+        assert_eq!(calibrated_prompt_estimate(u32::MAX, 10), u32::MAX);
+    }
+
+    /// The regression this guards: the raw store estimate omits the system
+    /// prompt / tool schemas / estimator bias, so real occupancy could sit
+    /// past the auto-compact threshold while the raw estimate stayed under
+    /// it — the output clamp (which IS calibrated) then squeezed
+    /// `max_tokens` to the floor and the model truncated tool JSON mid-call.
+    /// The decision must use the same calibrated occupancy as the clamp.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_compact_decision_uses_calibrated_occupancy() {
+        // model_max 40k → auto threshold = 40k - 20k (summary reserve)
+        // - 13k (buffer) = 7k. Raw store estimate ≈ 1.5k.
+        let messages = vec![
+            user_text(&"u1 ".repeat(500)),
+            assistant_text(&"a1 ".repeat(500)),
+            user_text("u2"),
+            assistant_text("a2"),
+        ];
+
+        // Raw estimate under threshold + zero offset → no compaction, no
+        // provider turn consumed, store untouched.
+        let provider = Arc::new(MockProvider::with_turns(vec![vec![
+            Event::TextDelta {
+                delta: compact_response().into(),
+            },
+            Event::Result {
+                data: Default::default(),
+            },
+        ]]));
+        let store = preload_store(messages.clone());
+        let qloop = QueryLoop::builder(provider.clone() as Arc<dyn Provider>, "mock")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .store(store.clone())
+            .model_max_tokens(40_000)
+            .build();
+        let (tx, _rx) = mpsc::unbounded();
+        let rewrote = maybe_auto_compact(
+            &qloop,
+            &qloop.compact_state.clone(),
+            &AbortController::new(),
+            &tx,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(!rewrote, "raw estimate is under threshold; must not fire");
+        assert_eq!(provider.remaining_turns(), 1);
+        assert_eq!(store.lock().unwrap().iter().count(), 4);
+
+        // Same store, but a calibration offset (true prompt minus estimate,
+        // as the provider reported it) pushes occupancy past the threshold
+        // → compaction fires and rewrites the store.
+        let store = preload_store(messages);
+        let qloop = QueryLoop::builder(provider.clone() as Arc<dyn Provider>, "mock")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .store(store.clone())
+            .model_max_tokens(40_000)
+            .build();
+        let (tx, _rx) = mpsc::unbounded();
+        let rewrote = maybe_auto_compact(
+            &qloop,
+            &qloop.compact_state.clone(),
+            &AbortController::new(),
+            &tx,
+            10_000,
+        )
+        .await
+        .unwrap();
+        assert!(rewrote, "calibrated occupancy crossed the threshold");
+        assert_eq!(provider.remaining_turns(), 0);
+        let has_boundary = store.lock().unwrap().iter().any(|m| {
+            matches!(
+                m,
+                Message::System { text, .. } if text == crate::compact::COMPACT_BOUNDARY_TEXT
+            )
+        });
+        assert!(has_boundary, "store should carry the compact boundary");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
