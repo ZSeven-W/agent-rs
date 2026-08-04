@@ -185,6 +185,12 @@ pub struct QueryLoop {
     /// if that alone drops the total back under the threshold the LLM
     /// compaction is skipped for this turn. Defaults to `false`.
     pub microcompact_enabled: bool,
+    /// Tighter tool-loop-guard thresholds for weak models: nudge on the 2nd
+    /// identical iteration and abort on the 4th (instead of 3rd/6th). Weak
+    /// models enter the repetition attractor faster and recover from the
+    /// nudge less often, so waiting the standard distance just burns calls.
+    /// Defaults to `false`.
+    pub strict_loop_guard: bool,
     /// Host-supplied extra instructions appended to the summarization
     /// prompt of every auto-compaction (see
     /// [`CompactWithHooksRequest::with_custom_instructions`]).
@@ -489,6 +495,7 @@ pub struct QueryLoopBuilder {
     reasoning_effort: Option<String>,
     use_prompt_cache: bool,
     microcompact_enabled: bool,
+    strict_loop_guard: bool,
     compact_instructions: Option<String>,
     session_memory: Option<Arc<dyn SessionMemoryStore>>,
 }
@@ -520,6 +527,7 @@ impl QueryLoopBuilder {
             reasoning_effort: None,
             use_prompt_cache: false,
             microcompact_enabled: false,
+            strict_loop_guard: false,
             compact_instructions: None,
             session_memory: None,
         }
@@ -649,6 +657,12 @@ impl QueryLoopBuilder {
         self.microcompact_enabled = on;
         self
     }
+    /// Tighter tool-loop-guard thresholds for weak models (nudge on the 2nd
+    /// identical iteration, abort on the 4th). Defaults to `false`.
+    pub fn strict_loop_guard(mut self, on: bool) -> Self {
+        self.strict_loop_guard = on;
+        self
+    }
     /// Extra instructions appended to the auto-compaction summarization
     /// prompt.
     pub fn compact_instructions(mut self, ci: impl Into<String>) -> Self {
@@ -699,6 +713,7 @@ impl QueryLoopBuilder {
             reasoning_effort: self.reasoning_effort,
             use_prompt_cache: self.use_prompt_cache,
             microcompact_enabled: self.microcompact_enabled,
+            strict_loop_guard: self.strict_loop_guard,
             compact_instructions: self.compact_instructions,
             session_memory: self.session_memory,
         }
@@ -974,6 +989,8 @@ async fn drive(
         // ids are excluded — they differ every iteration by construction).
         // Finished with the results below, once they exist.
         let mut iteration_hasher = std::collections::hash_map::DefaultHasher::new();
+        let iteration_tools: Vec<String> =
+            pending_tool_uses.iter().map(|tu| tu.name.clone()).collect();
         {
             use std::hash::Hash;
             for tu in &pending_tool_uses {
@@ -1216,6 +1233,7 @@ async fn drive(
             result_keys.hash(&mut iteration_hasher);
             loop_guard.observe(iteration_hasher.finish())
         };
+        let tool_streak = loop_guard.observe_tools(iteration_tools);
 
         // ----- YieldingResult phase: feed tool_results back to provider -----
         let allow_images = qloop.provider.capabilities().tool_result_images;
@@ -1259,7 +1277,15 @@ async fn drive(
         // The store is well-formed here (every tool_use has its result), so
         // both actions below are safe. Abort outranks the warn: by the time
         // the hard streak is reached the model has already ignored the nudge.
-        if repeat_streak >= LOOP_GUARD_ABORT_STREAK {
+        let (warn_streak, abort_streak) = if qloop.strict_loop_guard {
+            (
+                LOOP_GUARD_WARN_STREAK_STRICT,
+                LOOP_GUARD_ABORT_STREAK_STRICT,
+            )
+        } else {
+            (LOOP_GUARD_WARN_STREAK, LOOP_GUARD_ABORT_STREAK)
+        };
+        if repeat_streak >= abort_streak {
             let mut data = final_result.clone();
             data.stop_reason = Some("tool_loop".into());
             let _ = tx.unbounded_send(Ok(Event::Result { data }));
@@ -1270,7 +1296,7 @@ async fn drive(
             ))));
             return;
         }
-        if repeat_streak == LOOP_GUARD_WARN_STREAK {
+        if repeat_streak == warn_streak {
             let _ = tx.unbounded_send(Ok(Event::Notice {
                 code: "agent.loop.repeat".into(),
                 message: format!(
@@ -1282,6 +1308,44 @@ async fn drive(
                 header: child_header(&qloop.store),
                 content: vec![ContentBlock::Text {
                     text: LOOP_GUARD_WARNING.into(),
+                }],
+            };
+            if let Err(e) = push(&qloop.store, nudge) {
+                let _ = tx.unbounded_send(Err(e));
+                return;
+            }
+        }
+        // Same-tool streak (args vary — the identical-call guard above is
+        // blind to it): the "guess another keyword" spiral.
+        let (tool_warn, tool_abort) = if qloop.strict_loop_guard {
+            (TOOL_STREAK_WARN_STRICT, TOOL_STREAK_ABORT_STRICT)
+        } else {
+            (TOOL_STREAK_WARN, TOOL_STREAK_ABORT)
+        };
+        if tool_streak >= tool_abort {
+            let mut data = final_result.clone();
+            data.stop_reason = Some("tool_loop".into());
+            let _ = tx.unbounded_send(Ok(Event::Result { data }));
+            let _ = tx.unbounded_send(Err(AgentError::other(format!(
+                "tool-call loop detected: the same tool was called {} iterations in a row \
+                 with varying arguments and no other progress — stopping the turn",
+                tool_streak + 1
+            ))));
+            return;
+        }
+        if tool_streak == tool_warn {
+            let _ = tx.unbounded_send(Ok(Event::Notice {
+                code: "agent.loop.repeat".into(),
+                message: format!(
+                    "the same tool has been called {} times in a row — nudging the model \
+                     to change approach",
+                    tool_streak + 1
+                ),
+            }));
+            let nudge = Message::User {
+                header: child_header(&qloop.store),
+                content: vec![ContentBlock::Text {
+                    text: TOOL_STREAK_WARNING.into(),
                 }],
             };
             if let Err(e) = push(&qloop.store, nudge) {
@@ -1778,6 +1842,36 @@ const LOOP_GUARD_WARN_STREAK: u32 = 2;
 /// defaults to unbounded) or the user interrupts.
 const LOOP_GUARD_ABORT_STREAK: u32 = 5;
 
+/// Strict-mode thresholds ([`QueryLoopBuilder::strict_loop_guard`]): nudge on
+/// the 2nd identical iteration, abort on the 4th. Weak models enter the
+/// repetition attractor faster and rarely recover from the nudge.
+const LOOP_GUARD_WARN_STREAK_STRICT: u32 = 1;
+const LOOP_GUARD_ABORT_STREAK_STRICT: u32 = 3;
+
+/// Same-TOOL streak thresholds — applied ONLY to the static-answer discovery
+/// tools in [`STATIC_ANSWER_TOOLS`]: consecutive iterations calling the same
+/// such tool with varying args is the "guess another keyword" loop the
+/// identical-call guard cannot see (observed: 49 ToolSearch calls hunting
+/// for a tool that did not exist). Ordinary tools are exempt on purpose: a
+/// long run of sequential FileReads or greps with different targets is real
+/// work, and killing it broke legitimate 32-round chains in testing.
+const TOOL_STREAK_WARN: u32 = 6;
+const TOOL_STREAK_ABORT: u32 = 12;
+const TOOL_STREAK_WARN_STRICT: u32 = 4;
+const TOOL_STREAK_ABORT_STRICT: u32 = 8;
+
+/// Tools whose answer set is STATIC within a turn — re-querying them with
+/// endless keyword variants can never surface anything new, so a long
+/// same-tool streak on these is pathological by construction.
+const STATIC_ANSWER_TOOLS: &[&str] = &["ToolSearch"];
+
+/// The nudge injected when the same-tool streak trips.
+const TOOL_STREAK_WARNING: &str = "<system-reminder>Loop guard: you have called the SAME tool \
+    many times in a row with varying arguments. If the answers so far have not produced what \
+    you need, more variations will not either. Step back and change approach — use a different \
+    tool, or if the capability you are hunting for does not seem to exist, stop and say so to \
+    the user.</system-reminder>";
+
 /// The nudge injected into the transcript when [`LOOP_GUARD_WARN_STREAK`]
 /// trips. A `User` message (not `System`) because provider renderers skip
 /// `System` entries — the model must actually see this.
@@ -1793,6 +1887,9 @@ const LOOP_GUARD_WARNING: &str = "<system-reminder>Loop guard: your last several
 struct ToolLoopGuard {
     last_sig: Option<u64>,
     streak: u32,
+    /// Sorted, deduped tool-name set of the previous iteration.
+    last_tools: Option<Vec<String>>,
+    tool_streak: u32,
 }
 
 impl ToolLoopGuard {
@@ -1804,6 +1901,26 @@ impl ToolLoopGuard {
             self.streak = 0;
         }
         self.streak
+    }
+
+    /// Consecutive iterations whose (deduped) tool-name set was the same
+    /// single STATIC-ANSWER tool ([`STATIC_ANSWER_TOOLS`]). Mixed iterations
+    /// and ordinary tools reset the streak — they are real work.
+    fn observe_tools(&mut self, mut tools: Vec<String>) -> u32 {
+        tools.sort_unstable();
+        tools.dedup();
+        if tools.len() != 1 || !STATIC_ANSWER_TOOLS.contains(&tools[0].as_str()) {
+            self.last_tools = None;
+            self.tool_streak = 0;
+            return 0;
+        }
+        if self.last_tools.as_ref() == Some(&tools) {
+            self.tool_streak = self.tool_streak.saturating_add(1);
+        } else {
+            self.last_tools = Some(tools);
+            self.tool_streak = 0;
+        }
+        self.tool_streak
     }
 }
 
@@ -1860,7 +1977,7 @@ async fn maybe_auto_compact(
     let mut snapshot = snapshot;
     let mut rewrote = false;
     if qloop.microcompact_enabled
-        && occupancy >= crate::compact::warning_threshold(qloop.model_max_tokens)
+        && occupancy >= crate::compact::microcompact_threshold(qloop.model_max_tokens)
     {
         let threshold = crate::compact::auto_compact_threshold(qloop.model_max_tokens);
         let (mc, new_total, new_snapshot) = {
@@ -3386,16 +3503,118 @@ mod tests {
         assert_eq!(stop.as_deref(), Some("tool_loop"));
     }
 
-    /// Alternating between two different calls must never trip the guard —
-    /// only *consecutive identical* iterations count.
+    /// The "guess another keyword" spiral: the SAME tool called every
+    /// iteration with DIFFERENT args (and different results) — invisible to
+    /// the identical-call guard — must nudge at the 7th call and abort at
+    /// the 13th. Observed in the wild as 49 ToolSearch calls hunting for a
+    /// tool that did not exist.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tool_loop_guard_ignores_alternating_calls() {
-        let call = |id: &str, q: &str, last: bool| {
+    async fn same_tool_varying_args_trips_the_tool_streak_guard() {
+        let call = |i: usize| {
+            vec![
+                Event::ToolUse {
+                    id: format!("t{i}"),
+                    name: "ToolSearch".into(),
+                    input: serde_json::json!({ "q": format!("variant {i}") }),
+                },
+                Event::Result {
+                    data: ResultData {
+                        stop_reason: Some("tool_use".into()),
+                        ..Default::default()
+                    },
+                },
+            ]
+        };
+        let turns: Vec<Vec<Event>> = (0..30).map(call).collect();
+        let provider = Arc::new(MockProvider::with_turns(turns));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let qloop = QueryLoop::builder(provider, "m")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .tools(echo_registry("ToolSearch", calls.clone()))
+            .build();
+
+        let mut stream = qloop.run("go", AbortController::new()).await.unwrap();
+        let mut events = Vec::new();
+        let mut err = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(e) => events.push(e),
+                Err(e) => err = Some(e),
+            }
+        }
+        let err = err.expect("tool-streak guard terminates the turn");
+        assert!(
+            err.to_string().contains("varying arguments"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 13, "abort on the 13th call");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Notice { code, message } if code == "agent.loop.repeat"
+                    && message.contains("same tool")
+            )),
+            "expected the same-tool nudge notice"
+        );
+    }
+
+    /// Strict mode (weak models): abort lands on the 4th identical iteration
+    /// instead of the 6th.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn strict_loop_guard_aborts_on_the_fourth_identical_iteration() {
+        let same_call = |id: &str| {
             vec![
                 Event::ToolUse {
                     id: id.into(),
                     name: "calc".into(),
-                    input: serde_json::json!({ "q": q }),
+                    input: serde_json::json!({"q": "same"}),
+                },
+                Event::Result {
+                    data: ResultData {
+                        stop_reason: Some("tool_use".into()),
+                        ..Default::default()
+                    },
+                },
+            ]
+        };
+        let turns: Vec<Vec<Event>> = (0..10).map(|i| same_call(&format!("t{i}"))).collect();
+        let provider = Arc::new(MockProvider::with_turns(turns));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let qloop = QueryLoop::builder(provider, "m")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .tools(echo_registry("calc", calls.clone()))
+            .strict_loop_guard(true)
+            .build();
+
+        let mut stream = qloop.run("go", AbortController::new()).await.unwrap();
+        let mut err = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                err = Some(e);
+            }
+        }
+        assert!(err
+            .expect("strict guard terminates the turn")
+            .to_string()
+            .contains("tool-call loop detected"));
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "strict abort on the 4th");
+    }
+
+    /// Alternating between two different TOOLS must never trip either guard
+    /// tier — the exact guard sees differing calls and the same-tool streak
+    /// resets on every tool change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tool_loop_guard_ignores_alternating_calls() {
+        let call = |id: &str, tool: &str, last: bool| {
+            vec![
+                Event::ToolUse {
+                    id: id.into(),
+                    name: tool.into(),
+                    input: serde_json::json!({ "q": "work" }),
                 },
                 Event::Result {
                     data: ResultData {
@@ -3407,8 +3626,8 @@ mod tests {
         };
         let mut turns: Vec<Vec<Event>> = Vec::new();
         for i in 0..8 {
-            let q = if i % 2 == 0 { "a" } else { "b" };
-            turns.push(call(&format!("t{i}"), q, false));
+            let tool = if i % 2 == 0 { "calc" } else { "calc2" };
+            turns.push(call(&format!("t{i}"), tool, false));
         }
         turns.push(vec![
             Event::TextDelta { delta: "ok".into() },
@@ -3421,11 +3640,23 @@ mod tests {
         ]);
         let provider = Arc::new(MockProvider::with_turns(turns));
         let calls = Arc::new(AtomicUsize::new(0));
+        let registry = {
+            let mut r = ToolRegistry::new();
+            r.register(Arc::new(EchoTool {
+                name: "calc".into(),
+                calls: calls.clone(),
+            }));
+            r.register(Arc::new(EchoTool {
+                name: "calc2".into(),
+                calls: calls.clone(),
+            }));
+            Arc::new(r)
+        };
         let qloop = QueryLoop::builder(provider, "m")
             .permissions(Arc::new(
                 PermissionManager::new().with_mode(PermissionMode::Bypass),
             ))
-            .tools(echo_registry("calc", calls.clone()))
+            .tools(registry)
             .build();
 
         let mut stream = qloop.run("go", AbortController::new()).await.unwrap();

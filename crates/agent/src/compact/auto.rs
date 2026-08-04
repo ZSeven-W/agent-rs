@@ -51,6 +51,21 @@ pub fn warning_threshold(model_max_tokens: u32) -> u32 {
     effective_context_window(model_max_tokens).saturating_sub(WARNING_THRESHOLD_BUFFER_TOKENS)
 }
 
+/// Occupancy percentage from which microcompact (the free, no-LLM clearing of
+/// stale tool results) starts running each iteration.
+const MICROCOMPACT_PERCENT: u64 = 60;
+
+/// Token count from which microcompact may run. Deliberately EARLY — 60% of
+/// the window (never later than the warning threshold): stale tool results
+/// are re-derivable, clearing them costs no LLM call, and harvesting them
+/// early defers the real cache-reset point (an LLM compaction rewrites the
+/// prompt prefix and forfeits the provider's prompt-cache discount) much
+/// longer than waiting for the warning threshold did.
+pub fn microcompact_threshold(model_max_tokens: u32) -> u32 {
+    let early = ((model_max_tokens as u64) * MICROCOMPACT_PERCENT / 100) as u32;
+    early.min(warning_threshold(model_max_tokens))
+}
+
 /// Token count below which manual compaction shouldn't be required.
 pub fn manual_compact_threshold(model_max_tokens: u32) -> u32 {
     effective_context_window(model_max_tokens).saturating_sub(MANUAL_COMPACT_BUFFER_TOKENS)

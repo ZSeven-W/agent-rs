@@ -41,10 +41,11 @@ pub mod summarize;
 pub mod with_hooks;
 
 pub use auto::{
-    auto_compact_threshold, effective_context_window, manual_compact_threshold, warning_threshold,
-    AutoCompactDecision, AutoCompactReason, AutoCompactState, AUTOCOMPACT_BUFFER_TOKENS,
-    ERROR_THRESHOLD_BUFFER_TOKENS, MANUAL_COMPACT_BUFFER_TOKENS,
-    MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES, WARNING_THRESHOLD_BUFFER_TOKENS,
+    auto_compact_threshold, effective_context_window, manual_compact_threshold,
+    microcompact_threshold, warning_threshold, AutoCompactDecision, AutoCompactReason,
+    AutoCompactState, AUTOCOMPACT_BUFFER_TOKENS, ERROR_THRESHOLD_BUFFER_TOKENS,
+    MANUAL_COMPACT_BUFFER_TOKENS, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+    WARNING_THRESHOLD_BUFFER_TOKENS,
 };
 pub use grouping::{group_messages, safe_split_index, GroupKind, MessageGroup};
 pub use microcompact::{

@@ -83,7 +83,7 @@ impl Tool for ToolSearchTool {
         "ToolSearch"
     }
     fn description(&self) -> &str {
-        "Discover tools by keyword or by exact selection. Use 'select:Name1,Name2' to load specific tools, or pass a keyword query to search names + descriptions."
+        "Discover tools by keyword or by exact selection. Use 'select:Name1,Name2' to load specific tools, pass a keyword query to search names + descriptions, or query 'list' for the complete roster of available tools."
     }
     fn input_schema(&self) -> serde_json::Value {
         json!({
@@ -116,6 +116,18 @@ impl Tool for ToolSearchTool {
         // select shortcut. Models sometimes drop the prefix and
         // sometimes lowercase the name.
         let trimmed = parsed.query.trim();
+        // Explicit full listing — models ask for it in the wild ("all
+        // available tools full list") when they can't find what they want.
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "list" | "all" | "*" | "list all" | "all tools"
+        ) {
+            return Ok(json!({
+                "matches": self.roster(),
+                "query": parsed.query,
+                "total_candidate_tools": total,
+            }));
+        }
         let exact = self
             .candidates
             .list()
@@ -129,15 +141,41 @@ impl Tool for ToolSearchTool {
             }));
         }
         let matches = self.keyword_search(&parsed.query, max);
-        Ok(json!({
+        let mut out = json!({
             "matches": matches,
             "query": parsed.query,
             "total_candidate_tools": total,
-        }))
+        });
+        // A miss must not invite another guess: observed failure mode is a
+        // model re-searching dozens of keyword variants for a tool that does
+        // not exist. Hand it the COMPLETE roster (names are cheap) plus an
+        // explicit instruction to stop searching.
+        if out["matches"].as_array().is_some_and(|m| m.is_empty()) {
+            out["available_tools"] = json!(self.roster());
+            out["hint"] = json!(
+                "No tool matched this query. available_tools is the COMPLETE list of \
+                 tools that exist — pick one from it, or if none fits the need, the \
+                 capability does not exist as a tool: stop searching and tell the user."
+            );
+        }
+        Ok(out)
     }
 }
 
 impl ToolSearchTool {
+    /// Every candidate tool name, sorted for a deterministic (cacheable,
+    /// diffable) listing.
+    fn roster(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .candidates
+            .list()
+            .into_iter()
+            .map(|t| t.name().to_string())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     fn handle_select(&self, rest: &str, total: usize) -> serde_json::Value {
         let mut found: Vec<String> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
@@ -543,6 +581,47 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(names[0], "mcp__github__list_issues");
+    }
+
+    #[tokio::test]
+    async fn no_match_returns_the_complete_roster_and_a_stop_hint() {
+        // The observed failure mode: a model re-searching dozens of keyword
+        // variants for a tool that does not exist. A miss must hand it the
+        // full roster and tell it to stop guessing.
+        let reg = registry_with(vec![("FileRead", "read"), ("Bash", "shell")]);
+        let tool = ToolSearchTool::new(reg);
+        let out = tool
+            .call(&ctx(), json!({"query": "memory remember store"}))
+            .await
+            .unwrap();
+        assert!(out["matches"].as_array().unwrap().is_empty());
+        let roster: Vec<&str> = out["available_tools"]
+            .as_array()
+            .expect("miss carries the roster")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(roster, vec!["Bash", "FileRead"], "sorted, complete");
+        assert!(out["hint"].as_str().unwrap().contains("stop searching"));
+        // A successful search carries no roster (keeps results small).
+        let hit = tool.call(&ctx(), json!({"query": "shell"})).await.unwrap();
+        assert!(hit.get("available_tools").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_query_returns_every_tool() {
+        let reg = registry_with(vec![("FileRead", "read"), ("Bash", "shell")]);
+        let tool = ToolSearchTool::new(reg);
+        for q in ["list", "all", "*"] {
+            let out = tool.call(&ctx(), json!({"query": q})).await.unwrap();
+            let names: Vec<&str> = out["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(names, vec!["Bash", "FileRead"], "query {q}");
+        }
     }
 
     #[tokio::test]
