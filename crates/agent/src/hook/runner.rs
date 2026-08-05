@@ -200,6 +200,10 @@ impl ScriptProcessGuard {
         }
     }
 
+    // The `return`s are needed on the cfg branch that compiles alone;
+    // without them the platform block would be a stray expression
+    // statement when the sibling block is compiled away.
+    #[allow(clippy::needless_return)]
     fn kill_group(&self) -> bool {
         #[cfg(unix)]
         {

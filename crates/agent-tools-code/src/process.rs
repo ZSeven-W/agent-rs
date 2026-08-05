@@ -1,6 +1,6 @@
 //! Small process-spawn helpers shared by shell tools.
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "shell", feature = "bash-async")))]
 #[allow(unsafe_code)]
 pub(crate) fn detach_from_controlling_tty(cmd: &mut tokio::process::Command) {
     // `sudo` and similar programs can bypass stdin/stdout/stderr and prompt via
@@ -18,7 +18,7 @@ pub(crate) fn detach_from_controlling_tty(cmd: &mut tokio::process::Command) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), any(feature = "shell", feature = "bash-async")))]
 pub(crate) fn detach_from_controlling_tty(_cmd: &mut tokio::process::Command) {}
 
 #[cfg(all(unix, feature = "shell"))]

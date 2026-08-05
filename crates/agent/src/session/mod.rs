@@ -308,9 +308,19 @@ async fn acquire_session_lock(path: &Path, mode: LockMode) -> Result<StdFile, Se
     .map_err(|error| SessionError::Other(format!("session lock worker failed: {error}")))?
 }
 
+/// Stand-in guard so `let _lock = acquire_session_lock(...)` binds a
+/// non-unit value under BOTH cfgs — with `session-jsonl` the binding
+/// holds a real OS file lock for the enclosing scope, and dropping the
+/// `let` there would release it immediately.
 #[cfg(not(feature = "session-jsonl"))]
-async fn acquire_session_lock(_path: &Path, _mode: LockMode) -> Result<(), SessionError> {
-    Ok(())
+struct NoopSessionLock;
+
+#[cfg(not(feature = "session-jsonl"))]
+async fn acquire_session_lock(
+    _path: &Path,
+    _mode: LockMode,
+) -> Result<NoopSessionLock, SessionError> {
+    Ok(NoopSessionLock)
 }
 
 #[cfg(test)]
