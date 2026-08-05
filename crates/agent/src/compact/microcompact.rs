@@ -25,12 +25,20 @@ pub const CLEARED_PLACEHOLDER: &str = "[Old tool result content cleared]";
 /// Knobs controlling which tool results are eligible for clearing.
 #[derive(Debug, Clone, Copy)]
 pub struct MicrocompactConfig {
-    /// Tool results that appeared **at least this many turns ago**
-    /// (counted as User messages back from the most recent) are
-    /// candidates. Default 3.
+    /// Tool results that appeared **at least this many turns ago** are
+    /// candidates. A "turn" is a HUMAN-anchored User message — one whose
+    /// content carries any non-`ToolResult` block. Pure tool-result
+    /// batches (the query loop feeds every batch back as a User message)
+    /// do NOT advance the count: counting them made a result "3 turns
+    /// old" after just three more tool calls, so a long agentic turn had
+    /// everything but its last few results cleared, and the model
+    /// re-ran the same commands to recover what it had just read.
+    /// Default 3.
     pub min_age_turns: u32,
     /// Always preserve the most recent N tool results regardless of
-    /// age. Default 5.
+    /// age. With human-anchored ages the current turn's results are
+    /// already untouchable, so this only shields the tail of PREVIOUS
+    /// turns. Default 5.
     pub preserve_last_n: u32,
     /// Only clear tool results whose estimated token cost exceeds
     /// this. Cheap results aren't worth the structural mutation.
@@ -48,6 +56,35 @@ impl Default for MicrocompactConfig {
     }
 }
 
+/// Whether a message anchors a turn for age purposes: a User message
+/// carrying anything beyond tool results (a prompt, an image). An
+/// interrupted turn's folded message (tool_result + user text) counts —
+/// the human spoke. Runtime-injected guard nudges do NOT count (see
+/// [`is_injected_reminder`]).
+fn is_human_turn(msg: &Message) -> bool {
+    match msg {
+        Message::User { content, .. } => content.iter().any(|b| match b {
+            ContentBlock::ToolResult { .. } => false,
+            ContentBlock::Text { text } => !is_injected_reminder(text),
+            _ => true,
+        }),
+        _ => false,
+    }
+}
+
+/// Loop-guard / command-repeat nudges are User messages by transport
+/// necessity (provider renderers drop System entries), but nobody typed
+/// them. A message that is nothing but one `<system-reminder>` block must
+/// not advance tool-result ages — a few guard nudges inside one agentic
+/// turn would otherwise re-open the mid-turn clearing hole the
+/// human-anchored count exists to close. A REAL prompt that merely starts
+/// with an injected reminder (hosts prepend them to the user's text) has
+/// trailing content and still counts.
+fn is_injected_reminder(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("<system-reminder>") && t.ends_with("</system-reminder>")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MicrocompactResult {
     /// Number of tool result blocks whose content was replaced.
@@ -63,21 +100,18 @@ pub struct MicrocompactResult {
 
 /// Apply microcompaction in-place over `messages`.
 pub fn microcompact(messages: &mut [Message], config: &MicrocompactConfig) -> MicrocompactResult {
-    // First, identify how many User-anchored turns separate each
-    // ToolResult block from "now". We walk forward counting User
-    // messages, then backwards from the end so we can compute "turns
-    // ago" for each tool_result block.
-    let total_turns: u32 = messages
-        .iter()
-        .filter(|m| matches!(m, Message::User { .. }))
-        .count() as u32;
+    // First, identify how many human-anchored turns separate each
+    // ToolResult block from "now" (see [`is_human_turn`] — pure
+    // tool-result batches don't advance the count, so results from the
+    // CURRENT turn always have age 0 and are never cleared mid-turn).
+    let total_turns: u32 = messages.iter().filter(|m| is_human_turn(m)).count() as u32;
 
     // Pass 1: gather (msg_index, block_index, age_turns, token_cost)
     // for every ToolResult block.
     let mut candidates: Vec<(usize, usize, u32, u32, String)> = Vec::new();
     let mut user_seen: u32 = 0;
     for (mi, msg) in messages.iter().enumerate() {
-        if matches!(msg, Message::User { .. }) {
+        if is_human_turn(msg) {
             user_seen = user_seen.saturating_add(1);
         }
         if let Message::User { content, .. } = msg {
@@ -88,10 +122,10 @@ pub fn microcompact(messages: &mut [Message], config: &MicrocompactConfig) -> Mi
                     ..
                 } = block
                 {
-                    // age = total_turns - user_seen_so_far + 1, where
-                    // current message hadn't yet been counted...
-                    // user_seen here HAS been incremented for the
-                    // current User message, so age = total - user_seen.
+                    // `user_seen` has been incremented for the current
+                    // message if it anchors a turn, so age = total -
+                    // user_seen counts full turns strictly after this
+                    // result.
                     let age = total_turns.saturating_sub(user_seen);
                     let cost = estimate_block_tokens(result_content);
                     candidates.push((mi, bi, age, cost, tool_use_id.clone()));
@@ -299,6 +333,81 @@ mod tests {
                 panic!("expected Text content");
             }
         }
+    }
+
+    #[test]
+    fn a_single_turns_tool_results_are_never_cleared_mid_turn() {
+        // Regression: one human prompt followed by a long run of pure
+        // tool-result batches (how the query loop feeds results back).
+        // Counting those batches as turns made everything but the last
+        // few results "old" — the model then re-ran the same commands
+        // to recover what had just been cleared. With human-anchored
+        // ages every result in the current turn is age 0: untouchable.
+        let mut messages = vec![user_text("fix the tests")];
+        for i in 0..30 {
+            messages.push(user_with_tool_result(
+                &format!("tu_{i}"),
+                &"x".repeat(2_000),
+            ));
+        }
+        let result = microcompact(&mut messages, &MicrocompactConfig::default());
+        assert_eq!(result.cleared_count, 0, "mid-turn results must survive");
+    }
+
+    #[test]
+    fn injected_guard_nudges_do_not_advance_tool_result_ages() {
+        // A turn that trips the loop guard a few times must not have its
+        // own results aged into clearing range by the nudges.
+        let nudge = || Message::User {
+            header: Header::new(),
+            content: vec![ContentBlock::Text {
+                text: "<system-reminder>Loop guard: change approach.</system-reminder>".into(),
+            }],
+        };
+        let mut messages = vec![user_text("fix the tests")];
+        for i in 0..6 {
+            messages.push(user_with_tool_result(
+                &format!("tu_{i}"),
+                &"x".repeat(2_000),
+            ));
+            messages.push(nudge());
+        }
+        let result = microcompact(&mut messages, &MicrocompactConfig::default());
+        assert_eq!(result.cleared_count, 0, "nudges are not human turns");
+
+        // A real prompt that merely STARTS with a prepended reminder still
+        // anchors a turn.
+        let prefixed = Message::User {
+            header: Header::new(),
+            content: vec![ContentBlock::Text {
+                text: "<system-reminder>note</system-reminder>\nand now do this".into(),
+            }],
+        };
+        assert!(is_human_turn(&prefixed));
+        assert!(!is_human_turn(&nudge()));
+    }
+
+    #[test]
+    fn an_interrupt_fold_counts_as_a_human_turn() {
+        // A user interrupt folds its text into the same User message as
+        // the pending tool_result — the human spoke, so it anchors a
+        // turn.
+        let folded = Message::User {
+            header: Header::new(),
+            content: vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "tu_pending".into(),
+                    content: ToolResultContent::Text("aborted".into()),
+                    is_error: true,
+                },
+                ContentBlock::Text {
+                    text: "stop, do this instead".into(),
+                },
+            ],
+        };
+        assert!(is_human_turn(&folded));
+        assert!(is_human_turn(&user_text("plain prompt")));
+        assert!(!is_human_turn(&user_with_tool_result("tu", "payload")));
     }
 
     #[test]

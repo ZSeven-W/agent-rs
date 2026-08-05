@@ -1113,6 +1113,36 @@ async fn drive(
         // below into a synthetic `[interrupted]` result.
         let dispatched_ids: Vec<String> = surviving.iter().map(|tu| tu.id.clone()).collect();
 
+        // Command heads for the repeat guard, taken from SURVIVORS only —
+        // a call denied by permission or blocked by a hook never ran, and
+        // counting it would nudge the model for work that didn't happen.
+        // An explicit `cwd` keys separately: the same command in another
+        // directory is different work.
+        let iteration_bash_heads: Vec<String> = surviving
+            .iter()
+            .filter(|tu| matches!(tu.name.as_str(), "Bash" | "Shell" | "BashRun"))
+            .filter_map(|tu| {
+                let cmd = tu.input.get("command").and_then(|v| v.as_str())?;
+                let head = bash_command_head(cmd);
+                if head.is_empty() {
+                    return None;
+                }
+                Some(match tu.input.get("cwd").and_then(|v| v.as_str()) {
+                    Some(cwd) => format!("{cwd} :: {head}"),
+                    None => head,
+                })
+            })
+            .collect();
+        // A mutating fs tool in this batch means the workspace changed:
+        // re-running a build or test after an edit is fresh work, so all
+        // repeat counts start over.
+        if iteration_tools
+            .iter()
+            .any(|t| HEAD_RESET_TOOLS.contains(&t.as_str()))
+        {
+            loop_guard.reset_bash_heads();
+        }
+
         // ----- ToolCollecting phase: dispatch survivors via executor -----
         // Skipped when the consumer already vanished mid-permission-phase
         // (`terminate`); the reconcile below then synthesizes results for every
@@ -1346,6 +1376,38 @@ async fn drive(
                 header: child_header(&qloop.store),
                 content: vec![ContentBlock::Text {
                     text: TOOL_STREAK_WARNING.into(),
+                }],
+            };
+            if let Err(e) = push(&qloop.store, nudge) {
+                let _ = tx.unbounded_send(Err(e));
+                return;
+            }
+        }
+        // Same-command re-runs (the same-tool guard deliberately exempts
+        // Bash, and the identical-call guard is blind to a changed `| grep`
+        // tail): observed 49 re-runs of one vitest invocation in a single
+        // turn, each fetching a different slice of output the model had
+        // already produced. Nudge on a doubling cadence; never abort.
+        for head in iteration_bash_heads {
+            let Some(count) = loop_guard.observe_bash_head(head.clone()) else {
+                continue;
+            };
+            let _ = tx.unbounded_send(Ok(Event::Notice {
+                code: "agent.loop.rerun".into(),
+                message: format!("`{head}` has run {count} times this turn — nudging the model"),
+            }));
+            let nudge = Message::User {
+                header: child_header(&qloop.store),
+                content: vec![ContentBlock::Text {
+                    text: format!(
+                        "<system-reminder>Command-repeat guard: you have run `{head}` {count} \
+                         times this turn. Its earlier output is still in the conversation \
+                         above — re-running it to see a different slice repeats work you \
+                         already did. If you need the full output, run it ONCE redirected to \
+                         a file (e.g. `cmd > /tmp/out.txt 2>&1`) and read that file in \
+                         slices; re-run a build or test only after changing something it \
+                         depends on.</system-reminder>"
+                    ),
                 }],
             };
             if let Err(e) = push(&qloop.store, nudge) {
@@ -1880,6 +1942,59 @@ const LOOP_GUARD_WARNING: &str = "<system-reminder>Loop guard: your last several
     information. Change your approach — use a different tool or different arguments — or stop \
     and report what you found (or what is blocking you) to the user.</system-reminder>";
 
+/// Age-blind microcompact used only on the pinned-context salvage path:
+/// every tool result except the most recent few is fair game, current
+/// turn included — the alternative is failing the turn outright, and tool
+/// results are re-derivable in a way user/assistant text is not. Runs
+/// even when the routine microcompact ladder is disabled by config: that
+/// toggle governs the maintenance step, not last-resort salvage. The
+/// preserve floor is raised at the call site to cover results the model
+/// has not seen yet.
+const EMERGENCY_MICROCOMPACT: MicrocompactConfig = MicrocompactConfig {
+    min_age_turns: 0,
+    preserve_last_n: 3,
+    min_tokens_per_result: 50,
+};
+
+/// First same-command-head nudge fires at this many runs within one turn;
+/// afterwards the cadence doubles (10th, 20th, …) so the model is nudged,
+/// not nagged. Never aborts — re-running a build or test after a real edit
+/// is legitimate work.
+const BASH_REPEAT_WARN: u32 = 5;
+
+/// Tool names whose success means the workspace changed. Any of these in
+/// an iteration clears every command-head repeat count: post-edit re-runs
+/// are fresh work, and only edit-free grinding should accumulate.
+const HEAD_RESET_TOOLS: &[&str] = &[
+    "FileEdit",
+    "FileWrite",
+    "NotebookEdit",
+    "Edit",
+    "Write",
+    "MultiEdit",
+];
+
+/// Normalized "head" of a shell command: leading `cd <path> &&` hops are
+/// stripped (location, not action), everything from the first pipe or
+/// redirect on is cut (re-running `vitest x | grep A` and `vitest x |
+/// grep B` is the same work re-done for a different slice of its output),
+/// and the first four tokens identify the action.
+fn bash_command_head(command: &str) -> String {
+    let mut rest = command.trim();
+    while let Some(stripped) = rest.strip_prefix("cd ") {
+        let Some((_, after)) = stripped.split_once("&&") else {
+            break;
+        };
+        rest = after.trim_start();
+    }
+    let action = rest.split(['|', '>']).next().unwrap_or(rest);
+    action
+        .split_whitespace()
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Detects consecutive iterations with identical (tool calls, results)
 /// signatures. `observe` returns how many consecutive PRIOR iterations shared
 /// the given signature (0 on first sight or any change).
@@ -1890,6 +2005,9 @@ struct ToolLoopGuard {
     /// Sorted, deduped tool-name set of the previous iteration.
     last_tools: Option<Vec<String>>,
     tool_streak: u32,
+    /// Per-turn run counts and next nudge point for normalized shell
+    /// command heads (see [`bash_command_head`]).
+    bash_heads: std::collections::HashMap<String, (u32, u32)>,
 }
 
 impl ToolLoopGuard {
@@ -1922,6 +2040,30 @@ impl ToolLoopGuard {
         }
         self.tool_streak
     }
+
+    /// Count a run of a normalized shell-command head. Counts span the
+    /// WHOLE turn — re-runs interleave with other calls, so a consecutive
+    /// streak would never trip. Returns `Some(total)` when the count
+    /// reaches the nudge point ([`BASH_REPEAT_WARN`], then doubling).
+    fn observe_bash_head(&mut self, head: String) -> Option<u32> {
+        if head.is_empty() {
+            return None;
+        }
+        let entry = self.bash_heads.entry(head).or_insert((0, BASH_REPEAT_WARN));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= entry.1 {
+            entry.1 = entry.0.saturating_mul(2);
+            Some(entry.0)
+        } else {
+            None
+        }
+    }
+
+    /// The workspace changed (an edit tool ran) — every repeat count
+    /// starts over.
+    fn reset_bash_heads(&mut self) {
+        self.bash_heads.clear();
+    }
 }
 
 /// Returns whether the store was rewritten (microcompact or LLM compaction) so
@@ -1941,16 +2083,12 @@ async fn maybe_auto_compact(
     est_offset: i64,
 ) -> Result<bool, AgentError> {
     // Snapshot once — we want a stable view of the store for token
-    // accounting AND for the compaction request itself.
+    // accounting AND for the compaction request itself. Store-size
+    // minimums for the LLM partial compaction are checked just before
+    // that request, NOT here: a short but overfull store must still
+    // reach the pinned-context salvage / hard-stop below.
     let snapshot = snapshot(&qloop.store)?;
-    if snapshot.len() < 2 {
-        return Ok(false);
-    }
-
-    // Auto-compaction uses EarliestHalf, which compacts `len/2`
-    // messages. Skip when that would be fewer than the minimum.
-    let target_count = snapshot.len() / 2;
-    if target_count < MIN_PARTIAL_COMPACT_TARGET {
+    if snapshot.is_empty() {
         return Ok(false);
     }
 
@@ -2009,15 +2147,110 @@ async fn maybe_auto_compact(
         }
     }
 
+    // ----- Pinned context: emergency salvage, then hard stop -----
+    // When compaction is masked (circuit breaker / no-progress latch) the
+    // loop used to keep iterating anyway: the output clamp squeezes the
+    // completion toward the floor and the provider eventually rejects
+    // `prompt + max_tokens` — calls burn while the context sits pinned near
+    // 100%. An LLM retry is exactly what the latches exist to prevent (and
+    // a Full summarize request near the window overflows the provider input
+    // limit itself), so the rescue is the free, deterministic one: an
+    // age-blind microcompact that keeps only the last few tool results.
+    // Only when even that leaves the store beyond the manual-compact line
+    // does the turn fail, with an actionable message.
+    // (Skipped when no window is declared: every threshold degenerates to
+    // 0 there, and "pinned" is meaningless against an unknown window.)
+    if qloop.model_max_tokens > 0
+        && matches!(
+            decision.reason,
+            AutoCompactReason::CircuitBreakerOpen { .. } | AutoCompactReason::NoProgress
+        )
+    {
+        let manual_threshold = crate::compact::manual_compact_threshold(qloop.model_max_tokens);
+        let post_total: u32 = snapshot
+            .iter()
+            .map(estimate_tokens)
+            .fold(0u32, u32::saturating_add);
+        let mut post_occupancy = calibrated_prompt_estimate(post_total, est_offset);
+        if post_occupancy >= manual_threshold {
+            // Never clear results the model has not SEEN yet: everything
+            // after the last Assistant message answers tool calls whose
+            // output the model still awaits (this check runs before the
+            // next streaming request). Handing it "[cleared]" for a call
+            // it just made would re-trigger the exact re-run loop this
+            // path exists to stop.
+            let unseen_results: usize = snapshot
+                .iter()
+                .rev()
+                .take_while(|m| !matches!(m, Message::Assistant { .. }))
+                .filter_map(|m| match m {
+                    Message::User { content, .. } => Some(
+                        content
+                            .iter()
+                            .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                            .count(),
+                    ),
+                    _ => None,
+                })
+                .sum();
+            let emergency = MicrocompactConfig {
+                preserve_last_n: EMERGENCY_MICROCOMPACT
+                    .preserve_last_n
+                    .max(unseen_results.min(u32::MAX as usize) as u32),
+                ..EMERGENCY_MICROCOMPACT
+            };
+            let (mc, new_total) = {
+                let mut store = qloop
+                    .store
+                    .lock()
+                    .map_err(|_| AgentError::other("query store lock poisoned"))?;
+                let mc = apply_microcompact_to_store(&mut store, &emergency)?;
+                let new_total = store
+                    .iter()
+                    .map(estimate_tokens)
+                    .fold(0u32, u32::saturating_add);
+                (mc, new_total)
+            };
+            if mc.cleared_count > 0 {
+                let _ = tx.unbounded_send(Ok(Event::Notice {
+                    code: "agent.compact.emergency".into(),
+                    message: format!(
+                        "context pinned with compaction masked — emergency-cleared {} old \
+                         tool result(s), freed ~{} tokens",
+                        mc.cleared_count, mc.tokens_freed
+                    ),
+                }));
+                rewrote = true;
+                post_occupancy = calibrated_prompt_estimate(new_total, est_offset);
+                // The store shrank materially; the earlier no-progress
+                // verdict no longer describes it, so let future auto
+                // compaction try again once occupancy rebuilds. (The
+                // failure circuit breaker stays: clearing results proves
+                // nothing about the provider.)
+                if post_occupancy < crate::compact::auto_compact_threshold(qloop.model_max_tokens) {
+                    let mut s = state
+                        .lock()
+                        .map_err(|_| AgentError::other("compact state lock poisoned"))?;
+                    s.reset_no_progress();
+                }
+            }
+        }
+        if post_occupancy >= manual_threshold {
+            return Err(AgentError::other(
+                "context window is effectively full and auto-compaction cannot make progress \
+                 (compaction circuit breaker / no-progress latch is set); run a manual compact \
+                 or clear the session before continuing",
+            ));
+        }
+        return Ok(rewrote);
+    }
     if !decision.should_compact {
         return Ok(rewrote);
     }
-    // Defense in depth: evaluate() should already have masked these,
-    // but guard against future refactors changing the surface.
-    if matches!(
-        decision.reason,
-        AutoCompactReason::CircuitBreakerOpen { .. } | AutoCompactReason::NoProgress
-    ) {
+
+    // Auto-compaction uses EarliestHalf, which compacts `len/2` messages.
+    // Skip when the store is too short to split usefully.
+    if snapshot.len() < 2 || snapshot.len() / 2 < MIN_PARTIAL_COMPACT_TARGET {
         return Ok(rewrote);
     }
 
@@ -3406,6 +3639,176 @@ mod tests {
         assert!(has_boundary, "store should carry the compact boundary");
     }
 
+    #[tokio::test]
+    async fn a_pinned_context_with_masked_compaction_fails_the_turn() {
+        // The no-progress latch masks compaction; with the store past the
+        // manual-compact line the loop must error out with instructions
+        // instead of iterating toward a provider 400. Below that line the
+        // masked decision still just skips compaction.
+        let provider = Arc::new(MockProvider::with_turns(vec![]));
+        // ~50K estimated tokens on a 40K window: past every threshold.
+        // (Four messages, so the partial-compact minimum-target early
+        // return doesn't short-circuit before the hard-stop check.)
+        let messages = (0..4)
+            .map(|i| user_tool_result(&format!("tu_{i}"), &"x".repeat(50_000)))
+            .collect::<Vec<_>>();
+        let store = preload_store(messages);
+        let qloop = QueryLoop::builder(provider.clone() as Arc<dyn Provider>, "mock")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .store(store.clone())
+            .model_max_tokens(40_000)
+            .microcompact(false)
+            .build();
+        qloop.compact_state.lock().unwrap().record_no_progress();
+        let (tx, _rx) = mpsc::unbounded();
+        let err = maybe_auto_compact(
+            &qloop,
+            &qloop.compact_state.clone(),
+            &AbortController::new(),
+            &tx,
+            0,
+        )
+        .await
+        .expect_err("pinned context must fail the turn");
+        assert!(
+            err.to_string().contains("manual compact"),
+            "actionable message: {err}"
+        );
+
+        // A small store with the same latch: no error, no compaction.
+        let store = preload_store(
+            (0..4)
+                .map(|i| user_tool_result(&format!("tu_{i}"), "small"))
+                .collect::<Vec<_>>(),
+        );
+        let qloop = QueryLoop::builder(provider as Arc<dyn Provider>, "mock")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .store(store)
+            .model_max_tokens(40_000)
+            .microcompact(false)
+            .build();
+        qloop.compact_state.lock().unwrap().record_no_progress();
+        let (tx, _rx) = mpsc::unbounded();
+        let rewrote = maybe_auto_compact(
+            &qloop,
+            &qloop.compact_state.clone(),
+            &AbortController::new(),
+            &tx,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(!rewrote);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_context_rescued_by_emergency_clearing_continues_the_turn() {
+        // Mostly tool-result bulk: the age-blind emergency microcompact
+        // keeps the last 3 results, dropping occupancy below the
+        // manual-compact line — the turn continues instead of erroring.
+        // Each result follows its assistant tool_use turn (as in a real
+        // store), so only the final result counts as unseen.
+        let provider = Arc::new(MockProvider::with_turns(vec![]));
+        let mut messages = Vec::new();
+        for i in 0..10 {
+            messages.push(assistant_text(&format!("calling tool {i}")));
+            messages.push(user_tool_result(&format!("tu_{i}"), &"x".repeat(20_000)));
+        }
+        let store = preload_store(messages);
+        let qloop = QueryLoop::builder(provider as Arc<dyn Provider>, "mock")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .store(store.clone())
+            .model_max_tokens(40_000)
+            .microcompact(false)
+            .build();
+        qloop.compact_state.lock().unwrap().record_no_progress();
+        let (tx, mut rx) = mpsc::unbounded();
+        let rewrote = maybe_auto_compact(
+            &qloop,
+            &qloop.compact_state.clone(),
+            &AbortController::new(),
+            &tx,
+            0,
+        )
+        .await
+        .expect("emergency clearing rescues the turn");
+        assert!(rewrote, "the store was rewritten by the salvage pass");
+        let mut saw_emergency = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(&ev, Ok(Event::Notice { code, .. }) if code == "agent.compact.emergency") {
+                saw_emergency = true;
+            }
+        }
+        assert!(saw_emergency, "the salvage pass announces itself");
+        let placeholders = store
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                matches!(m, Message::User { content, .. } if matches!(
+                    &content[0],
+                    ContentBlock::ToolResult { content, .. }
+                        if content == &agent_tool_result_text(crate::compact::CLEARED_PLACEHOLDER)
+                ))
+            })
+            .count();
+        assert_eq!(placeholders, 7, "everything but the last 3 results cleared");
+        // Post-salvage occupancy is still above the auto threshold, so the
+        // no-progress latch stays latched.
+        assert!(qloop.compact_state.lock().unwrap().no_progress);
+    }
+
+    #[test]
+    fn bash_command_head_normalizes_location_and_output_filters() {
+        // `cd` hops and pipe/redirect tails don't change what work runs.
+        assert_eq!(
+            bash_command_head(
+                "cd /w/agent-frontend && npx vitest run src/a.test.tsx 2>&1 | grep -A22 x"
+            ),
+            "npx vitest run src/a.test.tsx"
+        );
+        assert_eq!(
+            bash_command_head("npx vitest run src/a.test.tsx --reporter=verbose | head -30"),
+            "npx vitest run src/a.test.tsx"
+        );
+        // Different grep patterns stay distinct heads (real search work).
+        assert_ne!(
+            bash_command_head("grep -rn alpha src"),
+            bash_command_head("grep -rn beta src")
+        );
+        assert_eq!(bash_command_head(""), "");
+    }
+
+    #[test]
+    fn bash_head_guard_nudges_at_five_then_doubles() {
+        let mut g = ToolLoopGuard::default();
+        let run = |g: &mut ToolLoopGuard| g.observe_bash_head("npx vitest run a".into());
+        for _ in 0..4 {
+            assert_eq!(run(&mut g), None);
+        }
+        assert_eq!(run(&mut g), Some(5));
+        for _ in 0..4 {
+            assert_eq!(run(&mut g), None);
+        }
+        assert_eq!(run(&mut g), Some(10));
+        // A different head keeps its own independent count.
+        assert_eq!(g.observe_bash_head("cargo test".into()), None);
+        // Empty heads (no command) never nudge.
+        assert_eq!(g.observe_bash_head(String::new()), None);
+        // An edit resets every count: post-edit re-runs are fresh work.
+        g.reset_bash_heads();
+        for _ in 0..4 {
+            assert_eq!(run(&mut g), None);
+        }
+        assert_eq!(run(&mut g), Some(5));
+    }
+
     #[test]
     fn tool_loop_guard_counts_consecutive_identical_signatures() {
         let mut g = ToolLoopGuard::default();
@@ -4012,10 +4415,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn microcompact_ladder_skips_llm_compaction_when_enough() {
-        // One huge OLD tool result (~100K tokens) + 5 small recent ones.
-        // model_max_tokens = 50_000 → auto threshold = 17_000.
-        // Pre-micro total ≈ 100K ≥ 17K → fires; clearing tu_0 alone drops
-        // the total below 17K → the LLM compaction turn must NOT run.
+        // One huge OLD tool result (~100K tokens) three human turns back
+        // + 5 small current-turn ones. model_max_tokens = 50_000 → auto
+        // threshold = 17_000. Pre-micro total ≈ 100K ≥ 17K → fires;
+        // clearing tu_0 alone drops the total below 17K → the LLM
+        // compaction turn must NOT run. (Ages count human-anchored turns
+        // only, so tu_0 needs real prompts after it to be old enough.)
         let provider = Arc::new(MockProvider::with_turns(vec![vec![
             Event::TextDelta { delta: "ok".into() },
             Event::Result {
@@ -4025,7 +4430,12 @@ mod tests {
                 },
             },
         ]]));
-        let mut preload = vec![user_tool_result("tu_0", &"x".repeat(400_000))];
+        let mut preload = vec![
+            user_tool_result("tu_0", &"x".repeat(400_000)),
+            user_text("earlier prompt one"),
+            user_text("earlier prompt two"),
+            user_text("earlier prompt three"),
+        ];
         for i in 1..6 {
             preload.push(user_tool_result(&format!("tu_{i}"), &"y".repeat(600)));
         }
