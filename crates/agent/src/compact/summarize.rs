@@ -21,7 +21,7 @@ use super::{
 };
 use crate::abort::AbortController;
 use crate::error::AgentError;
-use crate::message::{ContentBlock, Header, Message, MessageStore};
+use crate::message::{ContentBlock, Header, Message, MessageStore, ToolResultContent};
 use crate::provider::{Provider, StreamRequest};
 use crate::stream::Event;
 
@@ -95,6 +95,114 @@ fn token_split_index(messages: &[Message]) -> usize {
     // Unreachable (acc == total >= half at the last message); keep the
     // count-based midpoint as a safe fallback.
     (messages.len() / 2).max(1)
+}
+
+/// Make the request-only compact slice self-consistent for strict providers.
+///
+/// The token-midpoint split (and reactive compaction running MID-turn, when
+/// the newest tool_use legitimately has no result yet) can produce a slice
+/// where an assistant `tool_use` has no following `tool_result`, or where a
+/// leading `tool_result` lost its `tool_use` to the other half. Gateways that
+/// enforce OpenAI-style pairing reject either shape with a 400 ("tool_calls
+/// must be followed by tool messages"), which made auto-compaction fail
+/// repeatedly and trip its circuit breaker. Repair both shapes here:
+///
+/// - a `tool_use` with no result in the slice gets a synthetic error
+///   `tool_result` inserted directly after its assistant message;
+/// - a `tool_result` with no `tool_use` in the slice is downgraded to a
+///   plain-text block (its content still feeds the summary).
+///
+/// This never touches the store — the slice is request-only.
+fn sanitize_slice_for_request(messages: Vec<Message>) -> Vec<Message> {
+    use std::collections::HashSet;
+    let use_ids: HashSet<String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Assistant { content, .. } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|b| match b {
+            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let result_ids: HashSet<String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User { content, .. } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages {
+        match msg {
+            Message::User { header, content } => {
+                let content = content
+                    .into_iter()
+                    .map(|b| match b {
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } if !use_ids.contains(&tool_use_id) => {
+                            let text = match content {
+                                ToolResultContent::Text(t) => t,
+                                ToolResultContent::Blocks(blocks) => blocks
+                                    .iter()
+                                    .filter_map(|b| match b {
+                                        ContentBlock::Text { text } => Some(text.as_str()),
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            };
+                            ContentBlock::Text {
+                                text: format!("[tool result]\n{text}"),
+                            }
+                        }
+                        other => other,
+                    })
+                    .collect();
+                out.push(Message::User { header, content });
+            }
+            Message::Assistant { header, content } => {
+                let missing: Vec<String> = content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse { id, .. } if !result_ids.contains(id) => {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                out.push(Message::Assistant { header, content });
+                if !missing.is_empty() {
+                    out.push(Message::User {
+                        header: Header::new(),
+                        content: missing
+                            .into_iter()
+                            .map(|id| ContentBlock::ToolResult {
+                                tool_use_id: id,
+                                content: ToolResultContent::Text(
+                                    "[result not available in this slice]".into(),
+                                ),
+                                is_error: true,
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Compact `messages` into a single summary System message.
@@ -172,7 +280,7 @@ pub async fn compact_conversation(
     // text this way. A closing synthetic user turn re-anchors the request on
     // the summarize instruction. It is request-only: never stored, and not
     // part of `replaced_uuids`.
-    let mut request_messages = target_slice;
+    let mut request_messages = sanitize_slice_for_request(target_slice);
     request_messages.push(Message::User {
         header: Header::new(),
         content: vec![ContentBlock::Text {
@@ -377,6 +485,118 @@ mod tests {
             header: Header::new(),
             content: vec![ContentBlock::Text { text: text.into() }],
         }
+    }
+    fn assistant_tool_use(id: &str) -> Message {
+        Message::Assistant {
+            header: Header::new(),
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+            }],
+        }
+    }
+    fn user_tool_result(id: &str) -> Message {
+        Message::User {
+            header: Header::new(),
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: ToolResultContent::Text("ok".into()),
+                is_error: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn sanitize_inserts_result_for_dangling_tool_use() {
+        // Slice ends on an assistant tool_use whose result fell outside the
+        // slice (or hasn't arrived yet) — a synthetic error result must follow
+        // it immediately, or strict gateways 400 the compact request.
+        let out = sanitize_slice_for_request(vec![user("go"), assistant_tool_use("t1")]);
+        assert_eq!(out.len(), 3);
+        let Message::User { content, .. } = &out[2] else {
+            panic!(
+                "expected a synthetic tool_result user message, got {:?}",
+                out[2]
+            );
+        };
+        let ContentBlock::ToolResult {
+            tool_use_id,
+            is_error,
+            ..
+        } = &content[0]
+        else {
+            panic!("expected a tool_result block");
+        };
+        assert_eq!(tool_use_id, "t1");
+        assert!(is_error);
+    }
+
+    #[test]
+    fn sanitize_downgrades_orphan_tool_result_to_text() {
+        // LatestHalf slice starting with a tool_result whose tool_use went to
+        // the other half: the block becomes plain text (content preserved).
+        let out = sanitize_slice_for_request(vec![user_tool_result("gone"), assistant("done")]);
+        let Message::User { content, .. } = &out[0] else {
+            panic!("expected user message");
+        };
+        let ContentBlock::Text { text } = &content[0] else {
+            panic!("expected downgraded text block, got {:?}", content[0]);
+        };
+        assert!(text.contains("ok"), "content must survive: {text}");
+    }
+
+    #[test]
+    fn sanitize_keeps_paired_slice_unchanged() {
+        let msgs = vec![
+            user("go"),
+            assistant_tool_use("t1"),
+            user_tool_result("t1"),
+            assistant("done"),
+        ];
+        let out = sanitize_slice_for_request(msgs.clone());
+        assert_eq!(out.len(), msgs.len());
+        assert!(matches!(&out[1], Message::Assistant { .. }));
+        let Message::User { content, .. } = &out[2] else {
+            panic!()
+        };
+        assert!(matches!(content[0], ContentBlock::ToolResult { .. }));
+    }
+
+    #[tokio::test]
+    async fn compact_request_has_no_dangling_tool_use() {
+        // End-to-end: a transcript ending mid tool call must reach the
+        // provider with the dangling tool_use answered.
+        let provider = ScriptedProvider::from_text(happy_response());
+        let msgs = vec![user("go"), assistant_tool_use("t1")];
+        let result = compact_conversation(
+            &msgs,
+            &provider,
+            "m",
+            None,
+            PartialCompactDirection::Full,
+            AbortController::default(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let requests = provider.requests.lock().unwrap();
+        let sent = &requests[0].messages;
+        let use_pos = sent
+            .iter()
+            .position(|m| {
+                matches!(m, Message::Assistant { content, .. }
+                if content.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. })))
+            })
+            .expect("tool_use present");
+        let Message::User { content, .. } = &sent[use_pos + 1] else {
+            panic!("tool_use must be followed by a user message");
+        };
+        assert!(
+            content.iter().any(
+                |b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "t1")
+            ),
+            "synthetic result must directly follow the tool_use"
+        );
     }
 
     #[derive(Debug)]
