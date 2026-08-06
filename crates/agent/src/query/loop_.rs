@@ -755,6 +755,10 @@ async fn drive(
     // messages that no longer exist), so it resets to `None` and the next
     // provider turn re-calibrates.
     let mut prompt_calibration: Option<(u32, u32)> = None;
+    // Consecutive re-request nudges issued for tool calls the provider dropped
+    // because the output-token cap truncated their input JSON. Bounded so a
+    // model that overruns its budget every single time cannot grind forever.
+    let mut truncation_retries: u32 = 0;
     let mut loop_guard = ToolLoopGuard::default();
 
     loop {
@@ -935,6 +939,7 @@ async fn drive(
             stop_reason,
             model,
             prompt_tokens,
+            truncated_tool_use,
         } = match consume_turn(upstream, &tx, &abort).await {
             Ok(s) => s,
             Err(()) => return, // already-emitted error or aborted
@@ -959,6 +964,10 @@ async fn drive(
         // Push the assistant tool-use blocks and arm their repair under the
         // same fence used by DriverStream::drop. Once host shutdown holds this
         // fence, the driver cannot create a new dangling tool-use afterward.
+        // An EMPTY assistant message is never pushed (`content: []` fails
+        // provider validation on every subsequent request) — it can occur when
+        // the only content block was a tool call truncated by the token cap.
+        let assistant_is_empty = assistant_blocks.is_empty();
         let assistant = Message::Assistant {
             header: child_header(&qloop.store),
             content: assistant_blocks,
@@ -972,9 +981,11 @@ async fn drive(
             if abort.is_aborted() {
                 return;
             }
-            if let Err(e) = push(&qloop.store, assistant) {
-                let _ = tx.unbounded_send(Err(e));
-                return;
+            if !assistant_is_empty {
+                if let Err(e) = push(&qloop.store, assistant) {
+                    let _ = tx.unbounded_send(Err(e));
+                    return;
+                }
             }
             (!pending_ids.is_empty())
                 .then(|| PendingToolRepair::new(qloop.store.clone(), pending_ids))
@@ -982,6 +993,37 @@ async fn drive(
 
         // No tool_uses → we're done.
         let Some(mut repair_guard) = repair_guard else {
+            // ... unless the provider dropped a tool call whose input JSON the
+            // output-token cap cut mid-write: the model MEANT to act, so
+            // ending the turn here would strand the user on a partial answer.
+            // Nudge the model to re-issue the call in a fresh provider turn —
+            // its reasoning is already in context, so the retry is cheap and
+            // almost always completes. Bounded by MAX_TRUNCATION_RETRIES on
+            // top of the overall `max_iterations` budget.
+            if let Some(name) = truncated_tool_use.as_deref() {
+                if stop_reason.as_deref() == Some("max_tokens")
+                    && truncation_retries < MAX_TRUNCATION_RETRIES
+                {
+                    truncation_retries += 1;
+                    let nudge = Message::User {
+                        header: child_header(&qloop.store),
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "<system-reminder>Your `{name}` tool call was cut off by the \
+                                 output-token limit and discarded — the tool did NOT run. \
+                                 Re-issue the call now, going straight to the tool call with \
+                                 no preamble. If its input was large, split the work into \
+                                 smaller calls.</system-reminder>"
+                            ),
+                        }],
+                    };
+                    if let Err(e) = push(&qloop.store, nudge) {
+                        let _ = tx.unbounded_send(Err(e));
+                        return;
+                    }
+                    continue;
+                }
+            }
             break;
         };
 
@@ -1454,6 +1496,12 @@ const OUTPUT_CLAMP_RESERVE_FLOOR: u32 = 8_192;
 /// been trimmed before we get here.
 const MIN_CLAMPED_OUTPUT: u32 = 512;
 
+/// Maximum consecutive model re-request nudges after the provider dropped a
+/// tool call truncated by the output-token cap. Two attempts forgive a
+/// borderline budget; a model that overruns every time stops with the normal
+/// `max_tokens` result instead of grinding.
+const MAX_TRUNCATION_RETRIES: u32 = 2;
+
 /// Estimate the fixed per-request overhead the message-store token estimate
 /// omits: the system prompt plus the serialized tool schemas. Byte-rate (÷4)
 /// matches [`estimate_text_tokens`]'s ASCII path — good enough for a reserve.
@@ -1543,6 +1591,11 @@ struct TurnSummary {
     /// input + both cache tiers), if a Usage event arrived. Feeds the next
     /// iteration's output-clamp calibration.
     prompt_tokens: Option<u32>,
+    /// Name of a tool call the provider dropped because the output-token cap
+    /// cut its input JSON mid-write (`Result.metadata["truncated_tool_use"]`).
+    /// The driver nudges the model to re-issue the call instead of ending the
+    /// turn as if it had nothing left to do.
+    truncated_tool_use: Option<String>,
 }
 
 async fn consume_turn(
@@ -1596,6 +1649,12 @@ async fn consume_turn(
                 Event::Result { data } => {
                     summary.stop_reason = data.stop_reason.clone();
                     summary.model = data.model.clone();
+                    summary.truncated_tool_use = data
+                        .metadata
+                        .get("truncated_tool_use")
+                        .and_then(|t| t.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(String::from);
                     // Don't forward the per-turn Result yet — the driver
                     // emits a single final Result after the whole loop
                     // settles.
@@ -2860,6 +2919,75 @@ mod tests {
         );
         assert_eq!(captured[0].tools.len(), 1);
         assert_eq!(captured[0].tools[0].name, "calc");
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_call_nudges_model_to_reissue() {
+        // The provider dropped a tool call whose input the output-token cap
+        // cut mid-write (Result tagged via metadata, stop_reason max_tokens,
+        // no ToolUse event). The driver must NOT end the turn: it pushes a
+        // nudge user message and re-requests, and the second (clean) turn
+        // finishes normally.
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(ScriptedCapturingProvider {
+            captured: captured.clone(),
+            capabilities: ProviderCapabilities {
+                supports_tool_use: true,
+                ..Default::default()
+            },
+            turns: std::sync::Mutex::new(vec![
+                vec![
+                    Event::TextDelta {
+                        delta: "let me ask".into(),
+                    },
+                    Event::Result {
+                        data: ResultData {
+                            stop_reason: Some("max_tokens".into()),
+                            metadata: [(
+                                "truncated_tool_use".to_string(),
+                                serde_json::json!({"id": "t1", "name": "AskUserQuestion", "bytes": 396}),
+                            )]
+                            .into_iter()
+                            .collect(),
+                            ..Default::default()
+                        },
+                    },
+                ],
+                vec![
+                    Event::TextDelta {
+                        delta: "done".into(),
+                    },
+                    Event::Result {
+                        data: ResultData {
+                            stop_reason: Some("end_turn".into()),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            ]),
+        });
+        let qloop = QueryLoop::builder(provider, "m").build();
+        let mut stream = qloop.run("hi", AbortController::new()).await.unwrap();
+        let mut err = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                err = Some(e);
+            }
+        }
+        assert!(err.is_none(), "turn must complete cleanly: {err:?}");
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2, "expected exactly one retry request");
+        let Some(Message::User { content, .. }) = captured[1].messages.last() else {
+            panic!("retry request must end with the nudge user message");
+        };
+        let Some(ContentBlock::Text { text }) = content.first() else {
+            panic!("expected a text nudge block");
+        };
+        assert!(
+            text.contains("cut off by the output-token limit"),
+            "got: {text}"
+        );
+        assert!(text.contains("AskUserQuestion"), "got: {text}");
     }
 
     #[tokio::test]

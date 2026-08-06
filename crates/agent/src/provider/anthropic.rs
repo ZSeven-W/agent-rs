@@ -630,6 +630,21 @@ struct AnthropicError {
     message: String,
 }
 
+/// The actionable hard error for a tool_use whose input JSON the model never
+/// finished. Emitted when the truncation cannot be tied to the output-token
+/// cap (no `max_tokens` stop_reason arrived), so the query loop must not
+/// silently retry it.
+fn truncated_tool_use_error(id: &str, name: &str, bytes: usize, err: &str) -> AgentError {
+    AgentError::provider(
+        "anthropic",
+        format!(
+            "tool_use `{name}` input was cut off at {bytes} bytes — the model hit \
+             the output-token limit mid-call. Raise `max_output_tokens` in \
+             config or ask for a smaller change. (id={id}: {err})"
+        ),
+    )
+}
+
 async fn parse_sse_into_events<S>(
     byte_stream: S,
     tx: mpsc::UnboundedSender<Result<Event, AgentError>>,
@@ -643,6 +658,11 @@ async fn parse_sse_into_events<S>(
     let mut stop_reason: Option<String> = None;
     let mut total_usage = AccumulatedUsage::default();
     let mut saw_usage = false;
+    // A tool_use whose input JSON ended mid-write: (id, name, bytes, serde err).
+    // Whether that is recoverable depends on the message's stop_reason, which
+    // streams AFTER the block stop — so the decision is deferred to
+    // message_stop (or stream end).
+    let mut truncated_tool_use: Option<(String, String, usize, String)> = None;
 
     loop {
         let item = tokio::select! {
@@ -739,36 +759,31 @@ async fn parse_sse_into_events<S>(
                     } else {
                         match serde_json::from_str(&partial_json) {
                             Ok(v) => v,
+                            Err(err) if err.is_eof() => {
+                                // The model was cut off MID tool call, leaving
+                                // the accumulated JSON truncated (serde reports
+                                // an EOF). If the cut was the output-token cap
+                                // (stop_reason `max_tokens`, which streams
+                                // after this block), the call is recoverable:
+                                // drop it and let the query loop give the model
+                                // another provider turn to re-issue it. Record
+                                // and defer the decision to message_stop.
+                                truncated_tool_use =
+                                    Some((id, name, partial_json.len(), err.to_string()));
+                                continue;
+                            }
                             Err(err) => {
-                                // Tool-call input is malformed — the
-                                // turn cannot complete soundly. Surface
-                                // the error and terminate the stream
-                                // so the consumer doesn't see a
-                                // synthetic Result for a turn whose
-                                // tool call was silently dropped.
-                                //
-                                // The common cause is the model hitting
-                                // the output-token limit MID tool call,
-                                // which leaves the accumulated JSON
-                                // truncated (serde reports an EOF). Give
-                                // an actionable message instead of a raw
-                                // parser error so the user knows to raise
-                                // `max_output_tokens` (or ask for a
-                                // smaller change) rather than retry blind.
-                                let msg = if err.is_eof() {
-                                    format!(
-                                        "tool_use `{name}` input was cut off at {} bytes — the model hit \
-                                         the output-token limit mid-call. Raise `max_output_tokens` in \
-                                         config or ask for a smaller change. (id={id}: {err})",
-                                        partial_json.len()
-                                    )
-                                } else {
+                                // Genuinely malformed input JSON — the turn
+                                // cannot complete soundly. Surface the error
+                                // and terminate the stream so the consumer
+                                // doesn't see a synthetic Result for a turn
+                                // whose tool call was silently dropped.
+                                let _ = tx.unbounded_send(Err(AgentError::provider(
+                                    "anthropic",
                                     format!(
                                         "tool_use input JSON parse error (id={id}, name={name}): {err}"
-                                    )
-                                };
-                                let _ =
-                                    tx.unbounded_send(Err(AgentError::provider("anthropic", msg)));
+                                    ),
+                                )));
                                 return;
                             }
                         }
@@ -789,6 +804,30 @@ async fn parse_sse_into_events<S>(
                 }
             }
             SseEvent::MessageStop => {
+                let mut metadata: HashMap<String, serde_json::Value> = Default::default();
+                if let Some((id, name, bytes, err)) = truncated_tool_use.take() {
+                    if stop_reason.as_deref() == Some("max_tokens") {
+                        // Recoverable: the output-token cap cut the call. Drop
+                        // the partial block, surface a notice, and tag the
+                        // Result so the query loop can nudge the model to
+                        // re-issue the call in a fresh provider turn.
+                        let _ = tx.unbounded_send(Ok(Event::Notice {
+                            code: "tool_use_truncated".into(),
+                            message: format!(
+                                "`{name}` tool call was cut off at {bytes} bytes by the \
+                                 output-token limit — dropping the partial call for a retry"
+                            ),
+                        }));
+                        metadata.insert(
+                            "truncated_tool_use".into(),
+                            serde_json::json!({"id": id, "name": name, "bytes": bytes}),
+                        );
+                    } else {
+                        let _ = tx
+                            .unbounded_send(Err(truncated_tool_use_error(&id, &name, bytes, &err)));
+                        return;
+                    }
+                }
                 if saw_usage {
                     let _ = tx.unbounded_send(Ok(Event::Usage {
                         input_tokens: total_usage.input_tokens,
@@ -801,7 +840,7 @@ async fn parse_sse_into_events<S>(
                     data: ResultData {
                         stop_reason: stop_reason.clone(),
                         model: model.clone(),
-                        metadata: Default::default(),
+                        metadata,
                     },
                 }));
             }
@@ -813,6 +852,13 @@ async fn parse_sse_into_events<S>(
                 }));
             }
         }
+    }
+
+    // Stream ended without a message_stop while a truncated tool_use was
+    // pending — there is no stop_reason to prove the cut was the token cap,
+    // so fail loudly rather than silently dropping the call.
+    if let Some((id, name, bytes, err)) = truncated_tool_use {
+        let _ = tx.unbounded_send(Err(truncated_tool_use_error(&id, &name, bytes, &err)));
     }
 }
 
@@ -902,6 +948,100 @@ mod tests {
             msg.contains("cut off") && msg.contains("max_output_tokens"),
             "error should be actionable about the token limit; got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_use_with_max_tokens_stop_is_recoverable() {
+        use futures::StreamExt;
+        // Same truncation, but the stream carries stop_reason `max_tokens` and
+        // a proper message_stop: the partial call must be DROPPED (no ToolUse,
+        // no error), a notice emitted, and the Result tagged so the query loop
+        // can nudge the model to re-issue the call.
+        let start = serde_json::json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "AskUserQuestion"}
+        });
+        let delta = serde_json::json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"questions\": [{\"question\": \"which "}
+        });
+        let stop = serde_json::json!({"type": "content_block_stop", "index": 0});
+        let msg_delta = serde_json::json!({
+            "type": "message_delta", "delta": {"stop_reason": "max_tokens"}
+        });
+        let msg_stop = serde_json::json!({"type": "message_stop"});
+        let sse = format!(
+            "data: {start}\n\ndata: {delta}\n\ndata: {stop}\n\ndata: {msg_delta}\n\ndata: {msg_stop}\n\n"
+        );
+        let stream = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(sse))]);
+
+        let (tx, mut rx) = mpsc::unbounded::<Result<Event, AgentError>>();
+        parse_sse_into_events(stream, tx, AbortController::default()).await;
+
+        let mut notice = None;
+        let mut result = None;
+        let mut saw_tool_use = false;
+        let mut err = None;
+        while let Some(item) = rx.next().await {
+            match item {
+                Ok(Event::Notice { code, message }) => notice = Some((code, message)),
+                Ok(Event::Result { data }) => result = Some(data),
+                Ok(Event::ToolUse { .. }) => saw_tool_use = true,
+                Ok(_) => {}
+                Err(e) => err = Some(e),
+            }
+        }
+        assert!(
+            err.is_none(),
+            "recoverable truncation must not error: {err:?}"
+        );
+        assert!(!saw_tool_use, "the partial tool call must be dropped");
+        let (code, message) = notice.expect("expected a truncation notice");
+        assert_eq!(code, "tool_use_truncated");
+        assert!(message.contains("AskUserQuestion"), "got: {message}");
+        let data = result.expect("expected a Result event");
+        assert_eq!(data.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(
+            data.metadata["truncated_tool_use"]["name"],
+            serde_json::json!("AskUserQuestion")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_use_input_still_errors_immediately() {
+        use futures::StreamExt;
+        // A syntax error that is NOT an EOF (the model emitted garbage, not a
+        // token-cap cut) keeps the immediate hard error even when stop_reason
+        // would be recoverable.
+        let start = serde_json::json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "Bash"}
+        });
+        let delta = serde_json::json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"command\": !!}"}
+        });
+        let stop = serde_json::json!({"type": "content_block_stop", "index": 0});
+        let msg_delta = serde_json::json!({
+            "type": "message_delta", "delta": {"stop_reason": "max_tokens"}
+        });
+        let msg_stop = serde_json::json!({"type": "message_stop"});
+        let sse = format!(
+            "data: {start}\n\ndata: {delta}\n\ndata: {stop}\n\ndata: {msg_delta}\n\ndata: {msg_stop}\n\n"
+        );
+        let stream = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(sse))]);
+
+        let (tx, mut rx) = mpsc::unbounded::<Result<Event, AgentError>>();
+        parse_sse_into_events(stream, tx, AbortController::default()).await;
+
+        let mut err_msg = None;
+        while let Some(item) = rx.next().await {
+            if let Err(e) = item {
+                err_msg = Some(e.to_string());
+            }
+        }
+        let msg = err_msg.expect("expected a parse error");
+        assert!(msg.contains("parse error"), "got: {msg}");
     }
 
     #[test]
