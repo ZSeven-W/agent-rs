@@ -97,6 +97,60 @@ fn token_split_index(messages: &[Message]) -> usize {
     (messages.len() / 2).max(1)
 }
 
+/// Snap a raw token-midpoint split to a tool-pair-safe boundary before it
+/// becomes the STORE-mutating replaced set.
+///
+/// `repair_request_slice` protects only the request-only summarize slice;
+/// the tombstone set used to be the raw midpoint, so a split landing inside
+/// an `assistant tool_use → user tool_result` pair tombstoned one half and
+/// kept the other. Every later provider render then contained an orphaned
+/// `role:"tool"` message (OpenAI dialects) or a dangling `tool_use`
+/// (Anthropic) and the provider rejected EVERY subsequent request with a
+/// 400 — the session was permanently wedged "right after compaction".
+///
+/// Snap in the direction that keeps compaction PROGRESS (the whole pair
+/// joins the replaced set): forward past the pair for `EarliestHalf`
+/// (replaced = prefix), backward to the pair start for `LatestHalf`
+/// (replaced = suffix). When that direction is impossible (the pair ends
+/// the transcript / starts it), fall back to the other side — losing a
+/// little progress is fine; splitting the pair never is.
+fn pair_safe_split(
+    messages: &[Message],
+    target: usize,
+    direction: PartialCompactDirection,
+) -> usize {
+    let len = messages.len();
+    if len < 2 {
+        return target;
+    }
+    let groups = crate::compact::group_messages(messages);
+    let mut adjusted = target;
+    for group in &groups {
+        if group.is_atomic() && group.start < adjusted && adjusted <= group.end {
+            let forward = group.end + 1;
+            let backward = group.start;
+            adjusted = match direction {
+                PartialCompactDirection::EarliestHalf => {
+                    if forward <= len - 1 {
+                        forward
+                    } else {
+                        backward
+                    }
+                }
+                _ => {
+                    if backward >= 1 {
+                        backward
+                    } else {
+                        forward.min(len - 1)
+                    }
+                }
+            };
+            break;
+        }
+    }
+    adjusted.clamp(1, len - 1)
+}
+
 /// Make the request-only compact slice self-consistent for strict providers.
 ///
 /// The token-midpoint split (and reactive compaction running MID-turn, when
@@ -251,14 +305,14 @@ pub async fn compact_conversation(
             messages.iter().map(|m| m.uuid()).collect(),
         ),
         PartialCompactDirection::EarliestHalf => {
-            let mid = token_split_index(messages);
+            let mid = pair_safe_split(messages, token_split_index(messages), direction);
             (
                 messages[..mid].to_vec(),
                 messages[..mid].iter().map(|m| m.uuid()).collect(),
             )
         }
         PartialCompactDirection::LatestHalf => {
-            let mid = token_split_index(messages);
+            let mid = pair_safe_split(messages, token_split_index(messages), direction);
             (
                 messages[mid..].to_vec(),
                 messages[mid..].iter().map(|m| m.uuid()).collect(),
@@ -505,6 +559,46 @@ mod tests {
                 is_error: false,
             }],
         }
+    }
+
+    /// The STORE-mutating replaced set must never sever an
+    /// `assistant tool_use → user tool_result` pair: tombstoning one half
+    /// leaves every later provider render with an orphaned tool message and
+    /// the provider 400s ALL subsequent requests — the session wedges
+    /// permanently right after compaction.
+    #[test]
+    fn pair_safe_split_never_severs_a_tool_pair() {
+        // Pair spans indexes 1-2; force targets on both sides of it.
+        let messages = vec![
+            user("start"),
+            assistant_tool_use("t1"),
+            user_tool_result("t1"),
+            assistant("answer"),
+            user("next"),
+        ];
+        // Target 2 lands INSIDE the pair (after tool_use, before result).
+        let earliest = pair_safe_split(&messages, 2, PartialCompactDirection::EarliestHalf);
+        assert_eq!(earliest, 3, "EarliestHalf snaps forward past the pair");
+        let latest = pair_safe_split(&messages, 2, PartialCompactDirection::LatestHalf);
+        assert_eq!(latest, 1, "LatestHalf snaps back to the pair start");
+        // Boundaries outside the pair pass through untouched.
+        assert_eq!(
+            pair_safe_split(&messages, 3, PartialCompactDirection::EarliestHalf),
+            3
+        );
+        // A pair that ENDS the transcript: EarliestHalf cannot go forward,
+        // so it backs off instead of splitting.
+        let tail_pair = vec![
+            user("start"),
+            assistant("mid"),
+            assistant_tool_use("t2"),
+            user_tool_result("t2"),
+        ];
+        assert_eq!(
+            pair_safe_split(&tail_pair, 3, PartialCompactDirection::EarliestHalf),
+            2,
+            "no forward room — back off to the pair start"
+        );
     }
 
     #[test]
