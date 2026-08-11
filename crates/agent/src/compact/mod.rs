@@ -3,20 +3,25 @@
 //! Estimation rule (matches Zig agent/src/compact.zig and Claude Code's
 //! approximation):
 //! - 4 ASCII characters ≈ 1 token.
-//! - 1 CJK character = 1 token (Han/Hiragana/Katakana/Hangul ranges).
+//! - 1 CJK character ≈ 2 tokens (Han/Hiragana/Katakana/Hangul ranges;
+//!   deliberately conservative — real BPE runs 1.5–3 tokens per glyph,
+//!   and over-counting only compacts early while under-counting lets
+//!   the provider 400 the request first).
 //! - Tool-use JSON: serialize and count bytes / 4.
 //! - Other content blocks: text + structural overhead (~8 tokens for
 //!   image source headers, ~4 tokens for tool-result wrappers).
 //!
 //! ## Known accuracy trade-off
 //!
-//! The CJK 1:1 rule **under-counts** real BPE token cost — Anthropic's
-//! actual tokenizer typically produces 2–3 tokens per CJK glyph. The
-//! plan deliberately accepts this trade-off (the rule is fast +
-//! deterministic + matches the legacy Zig estimator), but CJK-heavy
-//! sessions may hit the provider's true context limit before our
-//! sliding-window / compact logic thinks they should. Phase 5+ may
-//! ship a tiktoken-based exact estimator behind a feature gate.
+//! The CJK 2:1 rule **over-counts** real BPE token cost — Anthropic's
+//! actual tokenizer typically produces 1.5–3 tokens per CJK glyph, so
+//! 2:1 errs high. The plan deliberately accepts this trade-off (the
+//! rule is fast + deterministic; over-counting compacts a little early,
+//! while the old 1:1 under-count let CJK-heavy sessions hit the
+//! provider's true context limit before our sliding-window / compact
+//! logic thought they should — the provider 400s and compaction is
+//! forced, mid-turn, at the worst moment). Phase 5+ may ship a
+//! tiktoken-based exact estimator behind a feature gate.
 //!
 //! Boundary marker: a synthetic [`Message::System`] inserted via
 //! [`insert_boundary_marker`] separates "old context (summary above)"
@@ -72,6 +77,132 @@ pub use with_hooks::{compact_with_hooks, CompactTrigger, CompactWithHooksRequest
 use crate::message::{ContentBlock, Header, ImageSource, Message, MessageStore, ToolResultContent};
 
 const BOUNDARY_MARKER_TEXT: &str = "CONTEXT SUMMARY BELOW";
+
+/// Repair tool-pairing damage in a message slice, IN PLACE.
+///
+/// A store damaged by an OLDER compaction — whose split tombstoned one
+/// half of an `assistant tool_use → user tool_result` pair — carries the
+/// orphan half forever. Strict gateways reject that shape with a 400
+/// ("The response must be a response to a preceding message with
+/// 'tool_calls'"), so EVERY subsequent turn fails and the session looks
+/// wedged "right after compaction". Two shapes are repaired:
+///
+/// - a `tool_result` whose `tool_use` is not live (tombstoned / absent)
+///   before it is downgraded to a plain-text block (content preserved);
+/// - a `tool_use` with no live result after it is downgraded to a text
+///   block. With `keep_trailing_dangling`, a dangling `tool_use` in the
+///   FINAL message is left alone — a legal "awaiting result" shape on
+///   Anthropic (request snapshots use this). Store repair uses `false`:
+///   persisted transcripts keep strict pairing.
+///
+/// Returns how many messages were rewritten. Tombstoned messages are
+/// never touched (providers skip them anyway).
+pub fn repair_pairing(messages: &mut [Message], keep_trailing_dangling: bool) -> usize {
+    use std::collections::HashMap;
+    // Last message index carrying each tool_use id (an id should be unique,
+    // but a repeated one counts only if a result follows its LAST use).
+    let mut use_at: HashMap<String, usize> = HashMap::new();
+    for (i, m) in messages.iter().enumerate() {
+        if let Message::Assistant { content, .. } = m {
+            for b in content {
+                if let ContentBlock::ToolUse { id, .. } = b {
+                    use_at.insert(id.clone(), i);
+                }
+            }
+        }
+    }
+    // Whether each tool_use has a live result AFTER its use.
+    let mut result_after: HashMap<String, bool> = HashMap::with_capacity(use_at.len());
+    for (id, &at) in &use_at {
+        let answered = messages.iter().enumerate().any(|(j, m)| {
+            j > at
+                && matches!(m, Message::User { content, .. } if content.iter().any(|b| {
+                    matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id)
+                }))
+        });
+        result_after.insert(id.clone(), answered);
+    }
+    let last = messages.len().saturating_sub(1);
+    let mut rewritten = 0usize;
+    for (i, m) in messages.iter_mut().enumerate() {
+        match m {
+            Message::User { content, .. } => {
+                for b in content.iter_mut() {
+                    let orphan = match b {
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content: rc,
+                            ..
+                        } if !use_at
+                            .get(tool_use_id.as_str())
+                            .map(|&at| at < i)
+                            .unwrap_or(false) =>
+                        {
+                            Some(format!("[tool result]\n{}", tool_result_to_text(rc)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(text) = orphan {
+                        *b = ContentBlock::Text { text };
+                        rewritten = rewritten.saturating_add(1);
+                    }
+                }
+            }
+            Message::Assistant { content, .. } => {
+                for b in content.iter_mut() {
+                    let dangling = match b {
+                        ContentBlock::ToolUse { id, name, .. }
+                            if (i != last || !keep_trailing_dangling)
+                                && !result_after.get(id.as_str()).copied().unwrap_or(false) =>
+                        {
+                            Some(format!("[tool call: {name}]\n{id}"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(text) = dangling {
+                        *b = ContentBlock::Text { text };
+                        rewritten = rewritten.saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rewritten
+}
+
+/// Repair tool-pairing damage in a [`MessageStore`] IN PLACE (used when a
+/// session is loaded from disk — fix the damage once instead of carrying
+/// it into every request). Message UUIDs survive; only the broken blocks
+/// are rewritten. Returns how many messages were rewritten.
+pub fn repair_store_pairing(store: &mut MessageStore) -> usize {
+    let mut snapshot: Vec<Message> = store.iter().cloned().collect();
+    let rewritten = repair_pairing(&mut snapshot, false);
+    if rewritten > 0 {
+        let mut rebuilt = MessageStore::new();
+        for msg in snapshot {
+            let _ = rebuilt.push(msg);
+        }
+        *store = rebuilt;
+    }
+    rewritten
+}
+
+/// Flatten a tool-result payload to plain text (content feeds the model
+/// even after the block is downgraded).
+pub fn tool_result_to_text(content: &ToolResultContent) -> String {
+    match content {
+        ToolResultContent::Text(t) => t.clone(),
+        ToolResultContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
 
 /// Estimate the number of tokens used by `msg`.
 ///
@@ -151,8 +282,15 @@ fn estimate_block_tokens(block: &ContentBlock) -> u32 {
 
 /// Estimate tokens for a single text string.
 ///
-/// - CJK chars are counted 1:1 (each character ≈ 1 token).
+/// - CJK chars are counted 2:1 (each character ≈ 2 tokens).
 /// - ASCII / non-CJK runs are counted at 4 chars per token.
+///
+/// The CJK 2:1 rule is deliberately CONSERVATIVE (over-count vs. the
+/// real BPE tokenizer, which typically produces 1.5–3 tokens per CJK
+/// glyph): under-counting makes auto-compaction fire late, so a
+/// CJK-heavy session hits the provider's true context limit first and
+/// the provider 400s the request — the exact "compaction never ran"
+/// wedge. A slight over-count only compacts a little early.
 pub fn estimate_text_tokens(text: &str) -> u32 {
     let mut cjk = 0u32;
     let mut other = 0u32;
@@ -163,7 +301,7 @@ pub fn estimate_text_tokens(text: &str) -> u32 {
             other = other.saturating_add(1);
         }
     }
-    cjk.saturating_add(other / 4)
+    cjk.saturating_mul(2).saturating_add(other / 4)
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -245,16 +383,16 @@ mod tests {
     }
 
     #[test]
-    fn estimate_cjk_one_per_char() {
-        assert_eq!(estimate_text_tokens("你好世界"), 4);
-        assert_eq!(estimate_text_tokens("こんにちは"), 5);
-        assert_eq!(estimate_text_tokens("안녕하세요"), 5);
+    fn estimate_cjk_two_per_char() {
+        assert_eq!(estimate_text_tokens("你好世界"), 8);
+        assert_eq!(estimate_text_tokens("こんにちは"), 10);
+        assert_eq!(estimate_text_tokens("안녕하세요"), 10);
     }
 
     #[test]
     fn estimate_mixed_cjk_and_ascii() {
-        // 4 ASCII + 4 CJK = 1 + 4 = 5 tokens.
-        assert_eq!(estimate_text_tokens("abcd你好世界"), 5);
+        // 4 ASCII + 4 CJK = 1 + 8 = 9 tokens.
+        assert_eq!(estimate_text_tokens("abcd你好世界"), 9);
     }
 
     #[test]
@@ -291,32 +429,32 @@ mod tests {
     #[test]
     fn estimate_corpus_within_5_percent_of_manual_count() {
         // Mixed-language sample where we manually computed the
-        // expected token count under our 4-ASCII / 1-CJK rule. This
+        // expected token count under our 4-ASCII / 2-CJK rule. This
         // pins the heuristic against drift; if a future change moves
         // the estimate by more than 5%, this test catches it.
         //
         // Per-message expected tokens (our rule, NOT real BPE):
         //   "Hello, world!"          (13 chars, ASCII)         → 13/4 = 3
-        //   "你好世界"               (4 CJK)                    → 4
-        //   "ありがとう"             (5 Hiragana)               → 5
-        //   "안녕하세요"             (5 Hangul)                 → 5
+        //   "你好世界"               (4 CJK)                    → 8
+        //   "ありがとう"             (5 Hiragana)               → 10
+        //   "안녕하세요"             (5 Hangul)                 → 10
         //   "abcdabcdabcdabcd"       (16 ASCII)                 → 4
-        //   "Mixed: 你好 abcd!"      (4 CJK + 11 ASCII = 4 + 2) → 6
-        //   "こんにちは abcd"        (5 Hiragana + 5 ASCII)     → 5 + 1 = 6
+        //   "Mixed: 你好 abcd!"      (4 CJK + 11 ASCII = 8 + 2) → 10
+        //   "こんにちは abcd"        (5 Hiragana + 5 ASCII)     → 10 + 1 = 11
         //   "" (empty)                                          → 0
         //   "x" * 400 (400 ASCII)                              → 100
-        //   "中" * 50  (50 CJK)                                 → 50
+        //   "中" * 50  (50 CJK)                                 → 100
         let samples: &[(&str, u32)] = &[
             ("Hello, world!", 3),
-            ("你好世界", 4),
-            ("ありがとう", 5),
-            ("안녕하세요", 5),
+            ("你好世界", 8),
+            ("ありがとう", 10),
+            ("안녕하세요", 10),
             ("abcdabcdabcdabcd", 4),
-            ("Mixed: 你好 abcd!", 6),
-            ("こんにちは abcd", 6),
+            ("Mixed: 你好 abcd!", 10),
+            ("こんにちは abcd", 11),
             ("", 0),
             (&"x".repeat(400), 100),
-            (&"中".repeat(50), 50),
+            (&"中".repeat(50), 100),
         ];
         let expected_total: u32 = samples.iter().map(|(_, e)| *e).sum();
         let actual_total: u32 = samples

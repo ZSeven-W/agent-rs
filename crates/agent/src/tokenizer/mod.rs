@@ -23,6 +23,31 @@ mod tiktoken_impl;
 #[cfg(feature = "tiktoken")]
 pub use tiktoken_impl::{TiktokenEncoding, TiktokenError, TiktokenTokenizer};
 
+#[cfg(feature = "tiktoken")]
+use std::sync::OnceLock;
+
+/// Exact message-level token estimate via real BPE (tiktoken), selected by
+/// model (Cl100kBase for Claude/unknown, O200kBase for GPT-4o-family, …).
+///
+/// The tokenizer is loaded once per process and cached. If the BPE vocab
+/// fails to load (stripped dep tree, offline), the estimate falls back to
+/// the heuristic [`crate::compact::estimate_tokens`] — exactness is a
+/// budget refinement, never a hard dependency.
+///
+/// Hosts that already know the provider's true usage (the TUI's `% ctx`
+/// badge, cost accounting) should keep using that; this is for the
+/// estimation-only paths (pre-turn compact decisions without calibration).
+#[cfg(feature = "tiktoken")]
+pub fn exact_message_tokens(model: &str, msg: &Message) -> u32 {
+    static TOKENIZER: OnceLock<Result<TiktokenTokenizer, String>> = OnceLock::new();
+    let tokenizer =
+        TOKENIZER.get_or_init(|| TiktokenTokenizer::for_model(model).map_err(|e| e.to_string()));
+    match tokenizer {
+        Ok(t) => t.count_message(msg),
+        Err(_) => crate::compact::estimate_tokens(msg),
+    }
+}
+
 use crate::message::{ContentBlock, Message, ToolResultContent};
 
 /// Pluggable tokenizer surface.
@@ -113,7 +138,8 @@ impl Tokenizer for HeuristicTokenizer {
 /// English at the cost of ASCII-only accuracy. Counts each
 /// alphanumeric run as 1 token if ≤8 chars, else `len / 4` tokens
 /// (mimicking how BPE breaks long words). Punctuation runs each
-/// count as 1 token. CJK chars count 1 each.
+/// count as 1 token. CJK chars count 2 each (conservative, matching
+/// `compact::estimate_text_tokens`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WordSplitTokenizer;
 
@@ -127,7 +153,7 @@ impl Tokenizer for WordSplitTokenizer {
                     total = total.saturating_add(token_for_run(alnum_run));
                     alnum_run = 0;
                 }
-                total = total.saturating_add(1);
+                total = total.saturating_add(2);
             } else if ch.is_alphanumeric() {
                 alnum_run = alnum_run.saturating_add(1);
             } else if ch.is_whitespace() {
@@ -189,7 +215,15 @@ mod tests {
     fn heuristic_tokenizer_matches_legacy_estimator() {
         let t = HeuristicTokenizer;
         assert_eq!(t.count_text("abcdefgh"), 2);
-        assert_eq!(t.count_text("你好"), 2);
+        // CJK counts 2:1 (conservative; matches the legacy estimator).
+        assert_eq!(t.count_text("你好"), 4);
+    }
+
+    #[test]
+    fn word_split_cjk_counts_two_per_char() {
+        let t = WordSplitTokenizer;
+        assert_eq!(t.count_text("你好世界"), 8);
+        assert_eq!(t.count_text("hello 世界"), 5); // 2 + 4 + 1? "hello"(1) + space + "世界"(4)
     }
 
     #[test]
@@ -216,9 +250,9 @@ mod tests {
     }
 
     #[test]
-    fn word_split_cjk_one_per_char() {
+    fn word_split_cjk_two_per_char() {
         let t = WordSplitTokenizer;
-        assert_eq!(t.count_text("你好世界"), 4);
+        assert_eq!(t.count_text("你好世界"), 8);
     }
 
     #[test]
@@ -248,8 +282,8 @@ mod tests {
     fn word_split_mixed_runs() {
         let t = WordSplitTokenizer;
         // "Hello, World! 你好"
-        // → "Hello"(1) "," (1) "World" (1) "!" (1) "你"(1) "好"(1) = 6
-        assert_eq!(t.count_text("Hello, World! 你好"), 6);
+        // → "Hello"(1) "," (1) "World" (1) "!" (1) "你"(2) "好"(2) = 8
+        assert_eq!(t.count_text("Hello, World! 你好"), 8);
     }
 
     #[test]
