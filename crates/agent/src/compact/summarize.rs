@@ -108,12 +108,23 @@ fn token_split_index(messages: &[Message]) -> usize {
 /// (Anthropic) and the provider rejected EVERY subsequent request with a
 /// 400 — the session was permanently wedged "right after compaction".
 ///
+/// A cut is legal iff NO unanswered tool_use crosses it. That balance is
+/// computed in one incremental sweep (DSH-style `inProgressToolCalls`):
+/// each assistant `tool_use` raises it, each user `tool_result` lowers it
+/// (clamped at zero so an orphaned result — damage from an even older
+/// compaction — cannot poison the sweep), and a cut whose balance is zero
+/// never severs a pair, adjacent or not.
+///
 /// Snap in the direction that keeps compaction PROGRESS (the whole pair
 /// joins the replaced set): forward past the pair for `EarliestHalf`
 /// (replaced = prefix), backward to the pair start for `LatestHalf`
-/// (replaced = suffix). When that direction is impossible (the pair ends
-/// the transcript / starts it), fall back to the other side — losing a
-/// little progress is fine; splitting the pair never is.
+/// (replaced = suffix). When that direction is impossible, fall back to
+/// the other side — losing a little progress is fine; splitting the pair
+/// never is. A transcript with no severable boundary at all degrades to
+/// `0` (EarliestHalf) or `len` (LatestHalf), i.e. an empty replaced set —
+/// no progress, but never a severed pair. Both `0` and `len` are legal:
+/// callers must tolerate an empty replaced set (the boundary/summary
+/// messages still get spliced in).
 fn pair_safe_split(
     messages: &[Message],
     target: usize,
@@ -123,32 +134,71 @@ fn pair_safe_split(
     if len < 2 {
         return target;
     }
-    let groups = crate::compact::group_messages(messages);
-    let mut adjusted = target;
-    for group in &groups {
-        if group.is_atomic() && group.start < adjusted && adjusted <= group.end {
-            let forward = group.end + 1;
-            let backward = group.start;
-            adjusted = match direction {
-                PartialCompactDirection::EarliestHalf => {
-                    if forward <= len - 1 {
-                        forward
-                    } else {
-                        backward
-                    }
-                }
-                _ => {
-                    if backward >= 1 {
-                        backward
-                    } else {
-                        forward.min(len - 1)
-                    }
-                }
-            };
-            break;
+    // balance[i] = unanswered tool_use count BEFORE position i (the cut
+    // between message i-1 and i). balance[0] is trivially 0.
+    let mut balance = vec![0i32; len + 1];
+    let mut acc = 0i32;
+    for (i, m) in messages.iter().enumerate() {
+        balance[i] = acc;
+        match m {
+            Message::Assistant { content, .. } => {
+                let uses = content
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
+                    .count() as i32;
+                acc = acc.saturating_add(uses);
+            }
+            Message::User { content, .. } => {
+                let results = content
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                    .count() as i32;
+                // Clamp at zero: an orphaned result (damage from an even
+                // older compaction) must not make every later cut look
+                // "unbalanced" — it is itself a broken pair half, not a
+                // barrier.
+                acc = acc.saturating_sub(results).max(0);
+            }
+            _ => {}
         }
     }
-    adjusted.clamp(1, len - 1)
+    balance[len] = acc;
+
+    let legal = |i: usize| balance[i] == 0;
+    // Direction of progress: EarliestHalf prefers cuts AFTER the target
+    // (more of the prefix joins the replaced set), LatestHalf BEFORE it.
+    match direction {
+        PartialCompactDirection::EarliestHalf => {
+            for i in target.min(len - 1)..len {
+                if legal(i) {
+                    return i;
+                }
+            }
+            // No legal cut at or after the target: back off toward the
+            // transcript head (0 = empty replaced set, always legal).
+            for i in (0..target.min(len)).rev() {
+                if legal(i) {
+                    return i;
+                }
+            }
+            0
+        }
+        _ => {
+            // LatestHalf: prefer cuts at/before the target.
+            for i in (1..=target.min(len)).rev() {
+                if legal(i) {
+                    return i;
+                }
+            }
+            // Fall back forward (len = empty replaced set, always legal).
+            for i in (target + 1)..=len {
+                if legal(i) {
+                    return i;
+                }
+            }
+            len
+        }
+    }
 }
 
 /// Make the request-only compact slice self-consistent for strict providers.

@@ -54,29 +54,47 @@ pub fn group_messages(messages: &[Message]) -> Vec<MessageGroup> {
     while i < messages.len() {
         match &messages[i] {
             Message::Assistant { content, .. } if has_tool_use(content) => {
-                // Look ahead: is the NEXT message a User carrying
-                // any matching tool_result?
-                let next_idx = i + 1;
-                if next_idx < messages.len() {
+                // Look ahead: absorb EVERY immediately-following User
+                // message carrying any matching tool_result into the
+                // atomic group. Providers accept one assistant tool_use
+                // batch answered across several consecutive user
+                // messages (e.g. an interrupt/repair path appends a
+                // synthetic result as its own user turn), so binding
+                // only the FIRST result message leaves later result
+                // messages severable — a split then orphans a
+                // tool_result and strict gateways 400 every subsequent
+                // request. A user message with no matching result (or
+                // any non-user message) ends the run.
+                let assistant_ids = collect_tool_use_ids(content);
+                let mut end = i;
+                let mut saw_result = false;
+                let mut j = i + 1;
+                while j < messages.len() {
                     if let Message::User {
                         content: next_content,
                         ..
-                    } = &messages[next_idx]
+                    } = &messages[j]
                     {
-                        let assistant_ids = collect_tool_use_ids(content);
                         let result_ids = collect_tool_result_ids(next_content);
                         if !assistant_ids.is_empty()
-                            && assistant_ids.iter().any(|id| result_ids.contains(id))
+                            && result_ids.iter().any(|id| assistant_ids.contains(id))
                         {
-                            out.push(MessageGroup {
-                                start: i,
-                                end: next_idx,
-                                kind: GroupKind::ToolDispatchSequence,
-                            });
-                            i = next_idx + 1;
+                            end = j;
+                            saw_result = true;
+                            j += 1;
                             continue;
                         }
                     }
+                    break;
+                }
+                if saw_result {
+                    out.push(MessageGroup {
+                        start: i,
+                        end,
+                        kind: GroupKind::ToolDispatchSequence,
+                    });
+                    i = end + 1;
+                    continue;
                 }
                 out.push(MessageGroup {
                     start: i,
