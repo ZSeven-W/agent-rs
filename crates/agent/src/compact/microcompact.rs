@@ -23,7 +23,7 @@ use crate::message::{ContentBlock, Message, ToolResultContent};
 pub const CLEARED_PLACEHOLDER: &str = "[Old tool result content cleared]";
 
 /// Knobs controlling which tool results are eligible for clearing.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MicrocompactConfig {
     /// Tool results that appeared **at least this many turns ago** are
     /// candidates. A "turn" is a HUMAN-anchored User message — one whose
@@ -44,6 +44,24 @@ pub struct MicrocompactConfig {
     /// this. Cheap results aren't worth the structural mutation.
     /// Default 100.
     pub min_tokens_per_result: u32,
+    /// Tool NAMES whose results are never cleared, regardless of age or
+    /// size. Interactive question tools (e.g. `AskUserQuestion`) return
+    /// the user's ACTUAL input as their payload — clearing it makes the
+    /// model believe it was never answered and re-ask the same question
+    /// forever. The names are matched against the `tool_use` that
+    /// produced each result (looked up through the assistant message),
+    /// so the exemption survives renames of the tool id. Default empty.
+    pub protected_tool_names: Vec<String>,
+    /// Maximum leading characters retained when a text payload is
+    /// cleared. Instead of replacing the WHOLE payload with the marker
+    /// (which made weak models re-run the same commands to recover what
+    /// they had just read), the head and the tail of the payload
+    /// survive and only the middle is replaced. Default 1000.
+    pub prune_head_chars: u32,
+    /// Maximum trailing characters retained when a text payload is
+    /// cleared (errors conventionally live at the END of a command's
+    /// output, so the tail is what the model most needs). Default 500.
+    pub prune_tail_chars: u32,
 }
 
 impl Default for MicrocompactConfig {
@@ -52,6 +70,9 @@ impl Default for MicrocompactConfig {
             min_age_turns: 3,
             preserve_last_n: 5,
             min_tokens_per_result: 100,
+            protected_tool_names: Vec::new(),
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
         }
     }
 }
@@ -106,6 +127,19 @@ pub fn microcompact(messages: &mut [Message], config: &MicrocompactConfig) -> Mi
     // CURRENT turn always have age 0 and are never cleared mid-turn).
     let total_turns: u32 = messages.iter().filter(|m| is_human_turn(m)).count() as u32;
 
+    // Map every tool_use id to its tool NAME so protected tools can be
+    // exempted by name (ids are per-call random; names are stable).
+    let mut use_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for m in messages.iter() {
+        if let Message::Assistant { content, .. } = m {
+            for b in content {
+                if let ContentBlock::ToolUse { id, name, .. } = b {
+                    use_name.insert(id.as_str(), name.as_str());
+                }
+            }
+        }
+    }
+
     // Pass 1: gather (msg_index, block_index, age_turns, token_cost)
     // for every ToolResult block.
     let mut candidates: Vec<(usize, usize, u32, u32, String)> = Vec::new();
@@ -122,6 +156,16 @@ pub fn microcompact(messages: &mut [Message], config: &MicrocompactConfig) -> Mi
                     ..
                 } = block
                 {
+                    // Interactive question tools return the user's actual
+                    // input — clearing that payload makes the model
+                    // re-ask forever. Skip protected tools outright.
+                    let protected = use_name
+                        .get(tool_use_id.as_str())
+                        .map(|name| config.protected_tool_names.iter().any(|p| p == name))
+                        .unwrap_or(false);
+                    if protected {
+                        continue;
+                    }
                     // `user_seen` has been incremented for the current
                     // message if it anchors a turn, so age = total -
                     // user_seen counts full turns strictly after this
@@ -153,26 +197,43 @@ pub fn microcompact(messages: &mut [Message], config: &MicrocompactConfig) -> Mi
         to_clear.push((mi, bi, tu_id, cost));
     }
 
-    // Pass 3: mutate.
+    // Pass 3: mutate. Instead of replacing the whole payload with the
+    // marker, keep the head and the tail (errors conventionally live at
+    // the END of a command's output) and replace only the middle — a
+    // fully-cleared result made weak models re-run the same commands to
+    // recover what they had just read.
     let mut cleared = 0usize;
     let mut tokens_freed: u32 = 0;
     let mut cleared_ids: Vec<String> = Vec::new();
     let mut modified_uuids: Vec<Uuid> = Vec::new();
     for (mi, bi, tu_id, cost) in to_clear {
-        let placeholder_cost: u32 = estimate_tokens_in_text(CLEARED_PLACEHOLDER);
-        let freed = cost.saturating_sub(placeholder_cost);
         if let Some(Message::User {
             content, header, ..
         }) = messages.get_mut(mi)
         {
             if let Some(ContentBlock::ToolResult { content: c, .. }) = content.get_mut(bi) {
-                *c = ToolResultContent::Text(CLEARED_PLACEHOLDER.into());
-            }
-            cleared = cleared.saturating_add(1);
-            tokens_freed = tokens_freed.saturating_add(freed);
-            cleared_ids.push(tu_id);
-            if !modified_uuids.contains(&header.uuid) {
-                modified_uuids.push(header.uuid);
+                let pruned = prune_payload(c, config.prune_head_chars, config.prune_tail_chars);
+                let pruned_cost: u32 = match &pruned {
+                    ToolResultContent::Text(t) => estimate_tokens_in_text(t),
+                    ToolResultContent::Blocks(bs) => bs
+                        .iter()
+                        .map(|b| {
+                            let m = Message::User {
+                                header: crate::message::Header::new(),
+                                content: vec![b.clone()],
+                            };
+                            estimate_tokens(&m)
+                        })
+                        .fold(0u32, u32::saturating_add),
+                };
+                let freed = cost.saturating_sub(pruned_cost);
+                *c = pruned;
+                cleared = cleared.saturating_add(1);
+                tokens_freed = tokens_freed.saturating_add(freed);
+                cleared_ids.push(tu_id);
+                if !modified_uuids.contains(&header.uuid) {
+                    modified_uuids.push(header.uuid);
+                }
             }
         }
     }
@@ -183,6 +244,46 @@ pub fn microcompact(messages: &mut [Message], config: &MicrocompactConfig) -> Mi
         cleared_tool_use_ids: cleared_ids,
         modified_message_uuids: modified_uuids,
     }
+}
+
+/// Replace the MIDDLE of a tool-result payload with the cleared marker,
+/// retaining `head` leading and `tail` trailing characters. Text blocks
+/// are sliced by Unicode scalar value (a retained boundary never splits
+/// a surrogate pair); rich-block payloads are pruned per text block,
+/// keeping non-text blocks intact.
+fn prune_payload(content: &ToolResultContent, head: u32, tail: u32) -> ToolResultContent {
+    match content {
+        ToolResultContent::Text(t) => ToolResultContent::Text(prune_text(t, head, tail)),
+        ToolResultContent::Blocks(bs) => ToolResultContent::Blocks(
+            bs.iter()
+                .map(|b| match b {
+                    ContentBlock::Text { text } => ContentBlock::Text {
+                        text: prune_text(text, head, tail),
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// Keep `head` leading and `tail` trailing characters of `text`,
+/// replacing the middle with the cleared marker. Payloads that fit
+/// within `head + tail` are returned untouched (nothing to prune).
+fn prune_text(text: &str, head: u32, tail: u32) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    let head = head as usize;
+    let tail = tail as usize;
+    if total <= head.saturating_add(tail) {
+        return text.to_string();
+    }
+    let kept_head: String = chars[..head].iter().collect();
+    let kept_tail: String = chars[total - tail..].iter().collect();
+    format!(
+        "{kept_head}\n\n{CLEARED_PLACEHOLDER} ({pruned} chars pruned)\n\n{kept_tail}",
+        pruned = total - head - tail,
+    )
 }
 
 /// Run [`microcompact`] over a [`MessageStore`]. The store is append-only,
@@ -275,6 +376,9 @@ mod tests {
             min_age_turns: 0,
             preserve_last_n: 5,
             min_tokens_per_result: 0,
+            protected_tool_names: Vec::new(),
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
         };
         let result = microcompact(&mut messages, &cfg);
         assert_eq!(result.cleared_count, 1);
@@ -294,6 +398,9 @@ mod tests {
             min_age_turns: 1,
             preserve_last_n: 0,
             min_tokens_per_result: 100, // require >= 100
+            protected_tool_names: Vec::new(),
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
         };
         let result = microcompact(&mut messages, &cfg);
         assert_eq!(result.cleared_count, 0);
@@ -316,23 +423,47 @@ mod tests {
             min_age_turns: 2,
             preserve_last_n: 0,
             min_tokens_per_result: 100,
+            protected_tool_names: Vec::new(),
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
         };
         let result = microcompact(&mut messages, &cfg);
         assert_eq!(result.cleared_count, 1);
         assert_eq!(result.cleared_tool_use_ids, vec!["tu_old"]);
         assert!(result.tokens_freed > 100);
-        // Verify the content was actually replaced.
+        // Verify the content was pruned, not erased: head + tail survive
+        // around the marker (default head 1000 / tail 500, so of the
+        // 2000 chars the head 1000 and tail 500 remain).
         if let Message::User { content, .. } = &messages[0] {
             if let ContentBlock::ToolResult {
                 content: ToolResultContent::Text(t),
                 ..
             } = &content[0]
             {
-                assert_eq!(t, CLEARED_PLACEHOLDER);
+                assert!(t.contains(CLEARED_PLACEHOLDER), "{t}");
+                assert!(t.starts_with(&"x".repeat(1000)), "head must survive");
+                assert!(t.ends_with(&"x".repeat(500)), "tail must survive");
             } else {
                 panic!("expected Text content");
             }
         }
+    }
+
+    #[test]
+    fn prune_text_keeps_head_and_tail_and_marks_the_middle() {
+        let pruned = prune_text(&"a".repeat(2_000), 100, 50);
+        assert!(pruned.starts_with(&"a".repeat(100)), "head");
+        assert!(pruned.ends_with(&"a".repeat(50)), "tail");
+        assert!(pruned.contains(CLEARED_PLACEHOLDER));
+        assert!(pruned.contains("1850 chars pruned"));
+        // Payloads within head+tail pass through untouched.
+        assert_eq!(prune_text("short", 100, 50), "short");
+        // Unicode-scalar slicing: a CJK string keeps whole characters.
+        let cjk = "中".repeat(300);
+        let out = prune_text(&cjk, 10, 5);
+        assert!(out.starts_with(&"中".repeat(10)));
+        assert!(out.ends_with(&"中".repeat(5)));
+        assert!(out.contains(CLEARED_PLACEHOLDER));
     }
 
     #[test]
@@ -433,6 +564,9 @@ mod tests {
             min_age_turns: 1,
             preserve_last_n: 0,
             min_tokens_per_result: 50,
+            protected_tool_names: Vec::new(),
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
         };
         let result = microcompact(&mut messages, &cfg);
         assert_eq!(result.cleared_count, 1);
@@ -454,6 +588,9 @@ mod tests {
             min_age_turns: 2,
             preserve_last_n: 0,
             min_tokens_per_result: 100,
+            protected_tool_names: Vec::new(),
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
         };
         let result = apply_microcompact_to_store(&mut store, &cfg).unwrap();
         assert_eq!(result.cleared_count, 1);
@@ -463,18 +600,99 @@ mod tests {
         let uuids_after: Vec<_> = store.iter().map(|m| m.uuid()).collect();
         assert_eq!(uuids_before, uuids_after);
 
-        // The payload is actually replaced in the store.
+        // The payload is pruned in the store: head + marker + tail.
         let first = store.iter().next().unwrap();
         match first {
             Message::User { content, .. } => match &content[0] {
                 ContentBlock::ToolResult { content, .. } => match content {
-                    ToolResultContent::Text(t) => assert_eq!(t, CLEARED_PLACEHOLDER),
+                    ToolResultContent::Text(t) => {
+                        assert!(t.contains(CLEARED_PLACEHOLDER), "{t}");
+                        assert!(t.starts_with(&"x".repeat(1000)), "head must survive");
+                        assert!(t.ends_with(&"x".repeat(500)), "tail must survive");
+                    }
                     other => panic!("expected text payload, got {other:?}"),
                 },
                 other => panic!("expected tool result, got {other:?}"),
             },
             other => panic!("expected user message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn protected_tool_results_are_never_cleared() {
+        // AskUserQuestion returns the user's ACTUAL input — clearing it
+        // makes the model believe it was never answered and re-ask
+        // forever. A protected name must survive every gate (age, size,
+        // preserve floor), while an unprotected same-shaped result is
+        // still cleared.
+        let big = "x".repeat(2_000); // ~500 tokens
+        let mut messages = vec![
+            Message::Assistant {
+                header: Header::new(),
+                content: vec![ContentBlock::ToolUse {
+                    id: "tu_ask".into(),
+                    name: "AskUserQuestion".into(),
+                    input: serde_json::json!({"questions": []}),
+                }],
+            },
+            user_with_tool_result("tu_ask", &big),
+            user_text("turn 2"),
+            user_text("turn 3"),
+            user_text("turn 4"),
+            user_text("turn 5"),
+        ];
+        let protected = MicrocompactConfig {
+            min_age_turns: 1,
+            preserve_last_n: 0,
+            min_tokens_per_result: 100,
+            protected_tool_names: vec!["AskUserQuestion".into()],
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
+        };
+        let result = microcompact(&mut messages, &protected);
+        assert_eq!(
+            result.cleared_count, 0,
+            "protected result must survive microcompaction"
+        );
+        // The payload is still intact.
+        if let Message::User { content, .. } = &messages[1] {
+            if let ContentBlock::ToolResult {
+                content: ToolResultContent::Text(t),
+                ..
+            } = &content[0]
+            {
+                assert_eq!(t, &big, "payload must be untouched");
+            } else {
+                panic!("expected Text content");
+            }
+        }
+        // Same shape WITHOUT the protection clears as before.
+        let mut messages = vec![
+            Message::Assistant {
+                header: Header::new(),
+                content: vec![ContentBlock::ToolUse {
+                    id: "tu_bash".into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                }],
+            },
+            user_with_tool_result("tu_bash", &big),
+            user_text("turn 2"),
+            user_text("turn 3"),
+            user_text("turn 4"),
+            user_text("turn 5"),
+        ];
+        let unprotected = MicrocompactConfig {
+            min_age_turns: 1,
+            preserve_last_n: 0,
+            min_tokens_per_result: 100,
+            protected_tool_names: vec!["AskUserQuestion".into()],
+            prune_head_chars: 1000,
+            prune_tail_chars: 500,
+        };
+        let result = microcompact(&mut messages, &unprotected);
+        assert_eq!(result.cleared_count, 1, "unprotected result still clears");
+        assert_eq!(result.cleared_tool_use_ids, vec!["tu_bash"]);
     }
 
     #[test]
