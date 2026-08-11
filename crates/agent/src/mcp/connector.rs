@@ -34,9 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientInfo, Implementation, Tool as McpTool,
-};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ClientInfo, Implementation};
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::child_process::{ConfigureCommandExt, TokioChildProcess};
 use rmcp::transport::streamable_http_client::{
@@ -317,7 +315,7 @@ pub struct RmcpConnection {
     server_name: String,
     peer: Peer<RoleClient>,
     service: AsyncMutex<Option<RunningService<RoleClient, ClientInfo>>>,
-    tools: Mutex<Vec<String>>,
+    tools: Mutex<HashMap<String, serde_json::Value>>,
     resources: Mutex<Vec<String>>,
 }
 
@@ -342,10 +340,16 @@ impl RmcpConnection {
                 "list_tools from MCP server '{server_name}' failed: {e}"
             ))
         })?;
-        let tool_names: Vec<String> = tools_vec
-            .iter()
-            .map(|t: &McpTool| t.name.to_string())
-            .collect();
+        // Keep the server-declared input schema per tool so hosts can
+        // advertise the REAL parameter contract to the model (a permissive
+        // catch-all object made models guess argument names — e.g. passing
+        // `instruction` where the server declares `text` — and fail the
+        // first call every time).
+        let mut tools: HashMap<String, serde_json::Value> = HashMap::new();
+        for t in tools_vec.iter() {
+            let schema = serde_json::Value::Object(t.input_schema.as_ref().clone());
+            tools.insert(t.name.to_string(), schema);
+        }
         // Resource listing is optional — servers may not advertise the
         // `resources` capability. We treat `MethodNotFound` (-32601)
         // as "no resources" silently. Other failures (transport blip,
@@ -378,7 +382,7 @@ impl RmcpConnection {
             server_name,
             peer,
             service: AsyncMutex::new(Some(service)),
-            tools: Mutex::new(tool_names),
+            tools: Mutex::new(tools),
             resources: Mutex::new(resources_vec),
         })
     }
@@ -400,7 +404,14 @@ fn is_method_not_found(err: &rmcp::ServiceError) -> bool {
 #[async_trait]
 impl Connection for RmcpConnection {
     fn tool_names(&self) -> Vec<String> {
-        self.tools.lock().map(|g| g.clone()).unwrap_or_default()
+        self.tools
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn tool_schema(&self, name: &str) -> Option<serde_json::Value> {
+        self.tools.lock().ok().and_then(|g| g.get(name).cloned())
     }
 
     fn resource_uris(&self) -> Vec<String> {

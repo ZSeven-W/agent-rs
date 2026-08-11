@@ -53,6 +53,10 @@ pub enum LifecycleError {
 pub trait Connection: std::fmt::Debug + Send + Sync {
     /// Tool names advertised by the server (post-handshake).
     fn tool_names(&self) -> Vec<String>;
+    /// The server-declared input schema of one tool (its JSON Schema
+    /// parameters contract), so hosts can advertise the REAL argument
+    /// shape to the model instead of a permissive catch-all.
+    fn tool_schema(&self, name: &str) -> Option<serde_json::Value>;
     /// Resource URIs advertised by the server (post-handshake).
     fn resource_uris(&self) -> Vec<String>;
     /// Invoke a tool. Wire-shape mirrors the agent's [`crate::tool`]
@@ -433,6 +437,17 @@ impl Lifecycle {
         }
     }
 
+    /// The server-declared input schema of one tool, when the connection is
+    /// live and the server advertised one. `None` for unknown servers/tools
+    /// or servers that omit the schema.
+    pub fn tool_schema(&self, server: &str, tool: &str) -> Option<serde_json::Value> {
+        let conn = {
+            let map = self.connections.lock().ok()?;
+            map.get(server).cloned()
+        }?;
+        conn.tool_schema(tool)
+    }
+
     /// Number of currently-connected servers.
     pub fn live_count(&self) -> usize {
         self.connections.lock().map(|m| m.len()).unwrap_or(0)
@@ -486,6 +501,9 @@ mod tests {
         fn tool_names(&self) -> Vec<String> {
             self.tools.clone()
         }
+        fn tool_schema(&self, _name: &str) -> Option<serde_json::Value> {
+            None
+        }
         fn resource_uris(&self) -> Vec<String> {
             vec![]
         }
@@ -523,6 +541,9 @@ mod tests {
     impl Connection for FailingCloseConnection {
         fn tool_names(&self) -> Vec<String> {
             vec![]
+        }
+        fn tool_schema(&self, _name: &str) -> Option<serde_json::Value> {
+            None
         }
         fn resource_uris(&self) -> Vec<String> {
             vec![]
