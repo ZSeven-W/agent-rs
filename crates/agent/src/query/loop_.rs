@@ -185,6 +185,10 @@ pub struct QueryLoop {
     /// if that alone drops the total back under the threshold the LLM
     /// compaction is skipped for this turn. Defaults to `false`.
     pub microcompact_enabled: bool,
+    /// Tool NAMES whose tool-result payloads microcompaction must never
+    /// clear (interactive question tools return the user's actual input;
+    /// clearing it makes the model re-ask forever). Empty by default.
+    pub microcompact_protected_tools: Vec<String>,
     /// Tighter tool-loop-guard thresholds for weak models: nudge on the 2nd
     /// identical iteration and abort on the 4th (instead of 3rd/6th). Weak
     /// models enter the repetition attractor faster and recover from the
@@ -495,6 +499,7 @@ pub struct QueryLoopBuilder {
     reasoning_effort: Option<String>,
     use_prompt_cache: bool,
     microcompact_enabled: bool,
+    microcompact_protected_tools: Vec<String>,
     strict_loop_guard: bool,
     compact_instructions: Option<String>,
     session_memory: Option<Arc<dyn SessionMemoryStore>>,
@@ -527,6 +532,7 @@ impl QueryLoopBuilder {
             reasoning_effort: None,
             use_prompt_cache: false,
             microcompact_enabled: false,
+            microcompact_protected_tools: Vec::new(),
             strict_loop_guard: false,
             compact_instructions: None,
             session_memory: None,
@@ -657,6 +663,13 @@ impl QueryLoopBuilder {
         self.microcompact_enabled = on;
         self
     }
+    /// Tool NAMES whose tool-result payloads microcompaction must never
+    /// clear (interactive question tools return the user's actual input;
+    /// clearing it makes the model re-ask forever). Empty by default.
+    pub fn microcompact_protected_tools(mut self, names: Vec<String>) -> Self {
+        self.microcompact_protected_tools = names;
+        self
+    }
     /// Tighter tool-loop-guard thresholds for weak models (nudge on the 2nd
     /// identical iteration, abort on the 4th). Defaults to `false`.
     pub fn strict_loop_guard(mut self, on: bool) -> Self {
@@ -713,6 +726,7 @@ impl QueryLoopBuilder {
             reasoning_effort: self.reasoning_effort,
             use_prompt_cache: self.use_prompt_cache,
             microcompact_enabled: self.microcompact_enabled,
+            microcompact_protected_tools: self.microcompact_protected_tools,
             strict_loop_guard: self.strict_loop_guard,
             compact_instructions: self.compact_instructions,
             session_memory: self.session_memory,
@@ -759,6 +773,11 @@ async fn drive(
     // because the output-token cap truncated their input JSON. Bounded so a
     // model that overruns its budget every single time cannot grind forever.
     let mut truncation_retries: u32 = 0;
+    // Consecutive empty responses (provider returned a bare completion
+    // with no text, no thinking, no tool call). Bounded — DeepSeek
+    // occasionally emits a bare `stop`; one retry almost always answers,
+    // but a provider that is genuinely empty must not spin.
+    let mut empty_response_retries: u32 = 0;
     let mut loop_guard = ToolLoopGuard::default();
 
     loop {
@@ -847,11 +866,15 @@ async fn drive(
         // ----- Streaming phase -----
         // The store is kept well-formed at the source (every dispatched
         // tool_use gets a tool_result before the turn can exit), so the raw
-        // snapshot is safe to send. Cross-turn same-role adjacency from an
+        // snapshot is safe to send — but a store damaged by an OLDER
+        // compaction (a severed tool pair) carries an orphan half forever;
+        // strict gateways 400 that shape, wedging the session. The
+        // defensive pass downgrades such orphans to text on the request
+        // copy (store untouched). Cross-turn same-role adjacency from an
         // interrupt (user tool_result followed by the next user prompt) is
         // folded by each provider's renderer.
         let messages = match snapshot(&qloop.store) {
-            Ok(m) => m,
+            Ok(m) => sanitize_request_messages(m),
             Err(e) => {
                 let _ = tx.unbounded_send(Err(e));
                 return;
@@ -1023,6 +1046,21 @@ async fn drive(
                     }
                     continue;
                 }
+            }
+            // Empty response: no text, no thinking, no tool call — the
+            // provider completed with nothing. DeepSeek occasionally
+            // emits a bare `stop`; a second sample almost always answers.
+            // Retry once (bounded) before ending the turn silently.
+            if assistant_is_empty && empty_response_retries < MAX_EMPTY_RESPONSE_RETRIES {
+                empty_response_retries += 1;
+                let _ = tx.unbounded_send(Ok(Event::Notice {
+                    code: "agent.empty_response".into(),
+                    message: format!(
+                        "model returned an empty response (attempt {}) — retrying once",
+                        empty_response_retries
+                    ),
+                }));
+                continue;
             }
             break;
         };
@@ -1305,6 +1343,28 @@ async fn drive(
             result_keys.hash(&mut iteration_hasher);
             loop_guard.observe(iteration_hasher.finish())
         };
+        // Nudge payloads are built BEFORE the moves below (iteration_tools
+        // and tool_results are consumed by observe_tools / the result
+        // feedback message): name the repeated tools and preview the
+        // identical results so a weak model sees WHY its calls are going
+        // nowhere instead of re-reading a generic warning.
+        let loop_tools_summary = iteration_tools.join(", ");
+        let loop_results_preview: Vec<String> = tool_results
+            .iter()
+            .take(2)
+            .map(|(_, ok, output)| {
+                let text = output.to_string();
+                let clipped: String = text.chars().take(160).collect();
+                format!(
+                    "{ok}: {clipped}{}",
+                    if text.chars().count() > 160 {
+                        "…"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect();
         let tool_streak = loop_guard.observe_tools(iteration_tools);
 
         // ----- YieldingResult phase: feed tool_results back to provider -----
@@ -1376,10 +1436,22 @@ async fn drive(
                     repeat_streak + 1
                 ),
             }));
+            // Concrete nudge: name the repeated tools and preview the
+            // identical results, so a weak model can see WHY its calls
+            // are going nowhere instead of re-reading a generic warning.
             let nudge = Message::User {
                 header: child_header(&qloop.store),
                 content: vec![ContentBlock::Text {
-                    text: LOOP_GUARD_WARNING.into(),
+                    text: format!(
+                        "<system-reminder>Loop guard: your last {} tool calls were IDENTICAL \
+                         and returned IDENTICAL results.\n- tools: {}\n- results: {}\nRepeating \
+                         the same call again will not yield new information. Change your \
+                         approach — use a different tool or different arguments — or stop and \
+                         report what you found (or what is blocking you) to the user.</system-reminder>",
+                        repeat_streak + 1,
+                        loop_tools_summary,
+                        loop_results_preview.join("\n- "),
+                    ),
                 }],
             };
             if let Err(e) = push(&qloop.store, nudge) {
@@ -1414,10 +1486,20 @@ async fn drive(
                     tool_streak + 1
                 ),
             }));
+            // Name the stuck tool so the nudge is actionable.
             let nudge = Message::User {
                 header: child_header(&qloop.store),
                 content: vec![ContentBlock::Text {
-                    text: TOOL_STREAK_WARNING.into(),
+                    text: format!(
+                        "<system-reminder>Loop guard: you have called the SAME tool \
+                         {count} times in a row with varying arguments (tools: {tools}). If \
+                         the answers so far have not produced what you need, more variations \
+                         will not either. Step back and change approach — use a different \
+                         tool, or if the capability you are hunting for does not seem to \
+                         exist, stop and say so to the user.</system-reminder>",
+                        count = tool_streak + 1,
+                        tools = loop_tools_summary,
+                    ),
                 }],
             };
             if let Err(e) = push(&qloop.store, nudge) {
@@ -1501,6 +1583,11 @@ const MIN_CLAMPED_OUTPUT: u32 = 512;
 /// borderline budget; a model that overruns every time stops with the normal
 /// `max_tokens` result instead of grinding.
 const MAX_TRUNCATION_RETRIES: u32 = 2;
+
+/// Empty responses (bare `stop` with no text/thinking/tool call) are
+/// retried once. DeepSeek occasionally emits one; a second sample almost
+/// always answers. One retry — a genuinely empty provider must not spin.
+const MAX_EMPTY_RESPONSE_RETRIES: u32 = 1;
 
 /// Estimate the fixed per-request overhead the message-store token estimate
 /// omits: the system prompt plus the serialized tool schemas. Byte-rate (÷4)
@@ -1724,6 +1811,24 @@ fn snapshot(store: &Arc<Mutex<MessageStore>>) -> Result<Vec<Message>, AgentError
         .lock()
         .map_err(|_| AgentError::other("query store lock poisoned"))?;
     Ok(s.iter().cloned().collect())
+}
+
+/// Defensive tool-pairing repair for one request snapshot.
+///
+/// The QueryLoop keeps the store well-formed (every dispatched tool_use is
+/// answered before the next request), and `pair_safe_split` keeps compaction
+/// from severing a pair. But a store damaged by an OLDER compaction — whose
+/// split tombstoned one half of an `assistant tool_use → user tool_result`
+/// pair — carries the orphan half forever. Strict gateways reject that shape
+/// with a 400 ("The response must be a response to a preceding message with
+/// 'tool_calls'"), so EVERY subsequent turn fails and the session looks
+/// wedged "right after compaction". Repair the REQUEST-ONLY copy (the store
+/// is never touched): orphans are downgraded to text, and a trailing
+/// dangling `tool_use` is kept — a legal "awaiting result" shape.
+fn sanitize_request_messages(messages: Vec<Message>) -> Vec<Message> {
+    let mut messages = messages;
+    crate::compact::repair_pairing(&mut messages, true);
+    messages
 }
 
 /// Whether an API failure is transient and worth retrying. Providers that report
@@ -1986,21 +2091,6 @@ const TOOL_STREAK_ABORT_STRICT: u32 = 8;
 /// same-tool streak on these is pathological by construction.
 const STATIC_ANSWER_TOOLS: &[&str] = &["ToolSearch"];
 
-/// The nudge injected when the same-tool streak trips.
-const TOOL_STREAK_WARNING: &str = "<system-reminder>Loop guard: you have called the SAME tool \
-    many times in a row with varying arguments. If the answers so far have not produced what \
-    you need, more variations will not either. Step back and change approach — use a different \
-    tool, or if the capability you are hunting for does not seem to exist, stop and say so to \
-    the user.</system-reminder>";
-
-/// The nudge injected into the transcript when [`LOOP_GUARD_WARN_STREAK`]
-/// trips. A `User` message (not `System`) because provider renderers skip
-/// `System` entries — the model must actually see this.
-const LOOP_GUARD_WARNING: &str = "<system-reminder>Loop guard: your last several tool calls were \
-    IDENTICAL and returned IDENTICAL results. Repeating the same call again will not yield new \
-    information. Change your approach — use a different tool or different arguments — or stop \
-    and report what you found (or what is blocking you) to the user.</system-reminder>";
-
 /// Age-blind microcompact used only on the pinned-context salvage path:
 /// every tool result except the most recent few is fair game, current
 /// turn included — the alternative is failing the turn outright, and tool
@@ -2013,6 +2103,9 @@ const EMERGENCY_MICROCOMPACT: MicrocompactConfig = MicrocompactConfig {
     min_age_turns: 0,
     preserve_last_n: 3,
     min_tokens_per_result: 50,
+    protected_tool_names: Vec::new(),
+    prune_head_chars: 800,
+    prune_tail_chars: 400,
 };
 
 /// First same-command-head nudge fires at this many runs within one turn;
@@ -2182,7 +2275,13 @@ async fn maybe_auto_compact(
                 .store
                 .lock()
                 .map_err(|_| AgentError::other("query store lock poisoned"))?;
-            let mc = apply_microcompact_to_store(&mut store, &MicrocompactConfig::default())?;
+            let mc = apply_microcompact_to_store(
+                &mut store,
+                &MicrocompactConfig {
+                    protected_tool_names: qloop.microcompact_protected_tools.clone(),
+                    ..MicrocompactConfig::default()
+                },
+            )?;
             let new_total = store
                 .iter()
                 .map(estimate_tokens)
@@ -2256,6 +2355,7 @@ async fn maybe_auto_compact(
                 preserve_last_n: EMERGENCY_MICROCOMPACT
                     .preserve_last_n
                     .max(unseen_results.min(u32::MAX as usize) as u32),
+                protected_tool_names: qloop.microcompact_protected_tools.clone(),
                 ..EMERGENCY_MICROCOMPACT
             };
             let (mc, new_total) = {
@@ -3852,7 +3952,11 @@ mod tests {
                 PermissionManager::new().with_mode(PermissionMode::Bypass),
             ))
             .store(store.clone())
-            .model_max_tokens(40_000)
+            // 50K: occupancy (50K) still pins the context, but the manual
+            // line (27K) sits well below the post-salvage total (~17K with
+            // head/tail pruning) — the rescue must not depend on the exact
+            // marker budget.
+            .model_max_tokens(50_000)
             .microcompact(false)
             .build();
         qloop.compact_state.lock().unwrap().record_no_progress();
@@ -3882,7 +3986,7 @@ mod tests {
                 matches!(m, Message::User { content, .. } if matches!(
                     &content[0],
                     ContentBlock::ToolResult { content, .. }
-                        if content == &agent_tool_result_text(crate::compact::CLEARED_PLACEHOLDER)
+                        if tool_result_text_contains(content, crate::compact::CLEARED_PLACEHOLDER)
                 ))
             })
             .count();
@@ -4482,6 +4586,57 @@ mod tests {
             .any(|e| matches!(e, Event::Notice { code, .. } if code == "agent.compact.ok")));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn empty_response_is_retried_once_then_succeeds() {
+        // DeepSeek occasionally emits a bare `stop` with no content, no
+        // thinking, no tool call. The loop must retry once (a second
+        // sample usually answers) instead of silently ending the turn.
+        let provider = Arc::new(MockProvider::with_turns(vec![
+            vec![Event::Result {
+                data: ResultData {
+                    stop_reason: Some("stop".into()),
+                    ..Default::default()
+                },
+            }],
+            vec![
+                Event::TextDelta { delta: "ok".into() },
+                Event::Result {
+                    data: ResultData {
+                        stop_reason: Some("end_turn".into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+        ]));
+        let store = preload_store(vec![]);
+        let qloop = QueryLoop::builder(provider.clone(), "mock")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .store(store.clone())
+            .build();
+        let mut stream = qloop.run("hi", AbortController::new()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            events.push(item.unwrap());
+        }
+        // Both turns consumed: the empty one and the successful retry.
+        assert_eq!(provider.remaining_turns(), 0);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { code, .. } if code == "agent.empty_response")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::TextDelta { delta } if delta == "ok")));
+        // The empty first turn produced no assistant message in the store.
+        let snap: Vec<_> = store.lock().unwrap().iter().cloned().collect();
+        let assistant_texts: usize = snap
+            .iter()
+            .filter(|m| matches!(m, Message::Assistant { content, .. } if !content.is_empty()))
+            .count();
+        assert_eq!(assistant_texts, 1, "only the retried answer is stored");
+    }
+
     #[tokio::test]
     async fn max_iterations_terminates_loop() {
         // Provider scripts an infinite tool_use loop (every turn requests
@@ -4537,8 +4692,112 @@ mod tests {
         }
     }
 
+    fn assistant_with_tool_use(tu_id: &str) -> Message {
+        Message::Assistant {
+            header: Header::new(),
+            content: vec![ContentBlock::ToolUse {
+                id: tu_id.into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+            }],
+        }
+    }
+
+    #[test]
+    fn sanitize_downgrades_orphan_tool_result_keeps_content() {
+        // A store damaged by an OLDER compaction severed the pair: the
+        // tool_use half is gone, the result half survives. Without the
+        // defensive pass the provider 400s every request; the pass must
+        // downgrade the orphan to text (content preserved).
+        let out = sanitize_request_messages(vec![user_tool_result("t1", "payload here")]);
+        let Message::User { content, .. } = &out[0] else {
+            panic!("expected user message");
+        };
+        let ContentBlock::Text { text } = &content[0] else {
+            panic!("expected downgraded text, got {:?}", content[0]);
+        };
+        assert!(text.contains("payload here"), "{text}");
+    }
+
+    #[test]
+    fn sanitize_downgrades_mid_transcript_dangling_tool_use() {
+        // tool_use without any result, followed by more conversation — not
+        // the legal trailing shape, so it must become text.
+        let out = sanitize_request_messages(vec![
+            user_text("go"),
+            assistant_with_tool_use("t1"),
+            user_text("next"),
+        ]);
+        let Message::Assistant { content, .. } = &out[1] else {
+            panic!("expected assistant message");
+        };
+        let ContentBlock::Text { text } = &content[0] else {
+            panic!("expected downgraded text, got {:?}", content[0]);
+        };
+        assert!(text.contains("tool call"), "{text}");
+    }
+
+    #[test]
+    fn sanitize_keeps_trailing_tool_use_and_paired_sequences() {
+        // A trailing assistant tool_use is a legal "awaiting result" shape;
+        // a fully paired sequence must pass through untouched.
+        let trailing =
+            sanitize_request_messages(vec![user_text("go"), assistant_with_tool_use("t1")]);
+        assert!(matches!(
+            &trailing[1],
+            Message::Assistant { content, .. } if matches!(content[0], ContentBlock::ToolUse { .. })
+        ));
+        let paired = vec![
+            user_text("go"),
+            assistant_with_tool_use("t1"),
+            user_tool_result("t1", "ok"),
+            assistant_text("done"),
+        ];
+        let out = sanitize_request_messages(paired.clone());
+        assert!(matches!(
+            &out[1],
+            Message::Assistant { content, .. } if matches!(content[0], ContentBlock::ToolUse { .. })
+        ));
+        assert!(matches!(
+            &out[2],
+            Message::User { content, .. } if matches!(content[0], ContentBlock::ToolResult { .. })
+        ));
+    }
+
+    #[test]
+    fn sanitize_ignores_tombstoned_halves() {
+        // The severed halves of an old pair: the tool_use is tombstoned and
+        // the result is live — Tombstones carry no tool_use, so the result
+        // is an orphan and must be downgraded (providers skip Tombstones).
+        let tombstone = Message::Tombstone {
+            header: Header::new(),
+            reason: "compacted".into(),
+        };
+        let out = sanitize_request_messages(vec![tombstone, user_tool_result("t1", "data")]);
+        let Message::User { content, .. } = &out[1] else {
+            panic!("expected user message");
+        };
+        assert!(matches!(content[0], ContentBlock::Text { .. }));
+    }
+
     fn agent_tool_result_text(payload: &str) -> crate::message::ToolResultContent {
         crate::message::ToolResultContent::Text(payload.into())
+    }
+
+    /// Whether a tool-result payload (text or blocks) contains `needle`.
+    /// Pruned payloads keep the head/tail around the marker, so tests
+    /// assert containment instead of whole-payload equality.
+    fn tool_result_text_contains(
+        content: &crate::message::ToolResultContent,
+        needle: &str,
+    ) -> bool {
+        match content {
+            crate::message::ToolResultContent::Text(t) => t.contains(needle),
+            crate::message::ToolResultContent::Blocks(bs) => bs.iter().any(|b| match b {
+                ContentBlock::Text { text } => text.contains(needle),
+                _ => false,
+            }),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4589,21 +4848,96 @@ mod tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, Event::Notice { code, .. } if code == "agent.compact.ok")));
-        // tu_0's payload was cleared in the store; no tombstones exist.
+        // tu_0's payload was pruned in the store (head + marker + tail);
+        // no tombstones exist.
         let snap: Vec<_> = store.lock().unwrap().iter().cloned().collect();
         assert!(!snap.iter().any(|m| matches!(m, Message::Tombstone { .. })));
         match &snap[0] {
             Message::User { content, .. } => match &content[0] {
                 ContentBlock::ToolResult { content, .. } => {
-                    assert_eq!(
-                        content,
-                        &agent_tool_result_text(crate::compact::CLEARED_PLACEHOLDER)
+                    assert!(
+                        tool_result_text_contains(content, crate::compact::CLEARED_PLACEHOLDER),
+                        "pruned payload must carry the marker"
                     );
                 }
                 other => panic!("expected tool result, got {other:?}"),
             },
             other => panic!("expected user message, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn microcompact_ladder_spares_protected_tool_results() {
+        // AskUserQuestion results carry the user's ACTUAL input; the
+        // auto-compact ladder must never clear them even when old and
+        // huge. One 400K-char protected result, three human turns back,
+        // followed by 5 recent results: unprotected it is the only
+        // eligible target; protected it must survive untouched.
+        let provider = Arc::new(MockProvider::with_turns(vec![
+            vec![
+                Event::TextDelta {
+                    delta: compact_response().into(),
+                },
+                Event::Result {
+                    data: Default::default(),
+                },
+            ],
+            vec![
+                Event::TextDelta { delta: "ok".into() },
+                Event::Result {
+                    data: ResultData {
+                        stop_reason: Some("end_turn".into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+        ]));
+        let mut preload = vec![
+            Message::Assistant {
+                header: Header::new(),
+                content: vec![ContentBlock::ToolUse {
+                    id: "tu_ask".into(),
+                    name: "AskUserQuestion".into(),
+                    input: serde_json::json!({"questions": []}),
+                }],
+            },
+            user_tool_result("tu_ask", &"x".repeat(400_000)),
+            user_text("earlier prompt one"),
+            user_text("earlier prompt two"),
+            user_text("earlier prompt three"),
+        ];
+        for i in 1..6 {
+            preload.push(user_tool_result(&format!("tu_{i}"), &"y".repeat(600)));
+        }
+        let store = preload_store(preload);
+        let qloop = QueryLoop::builder(provider.clone(), "mock")
+            .permissions(Arc::new(
+                PermissionManager::new().with_mode(PermissionMode::Bypass),
+            ))
+            .store(store.clone())
+            .model_max_tokens(50_000)
+            .microcompact(true)
+            .microcompact_protected_tools(vec!["AskUserQuestion".into()])
+            .build();
+        let mut stream = qloop.run("trigger", AbortController::new()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            events.push(item.unwrap());
+        }
+        // The only eligible (old, huge) result is protected, so the ladder
+        // cleared NOTHING (no micro notice) and the LLM compaction took
+        // over (compact.ok fired, both provider turns consumed). Without
+        // the protection the ladder would clear tu_ask, drop below the
+        // threshold, and skip the LLM compaction — the compact.ok notice
+        // and the consumed second turn prove the protection reached the
+        // ladder rather than the threshold never firing.
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { code, .. } if code == "agent.compact.micro")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { code, .. } if code == "agent.compact.ok")));
+        assert_eq!(provider.remaining_turns(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
