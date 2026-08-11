@@ -21,7 +21,10 @@ default = ["anthropic"]
 
 # Provider gates (Phase 2 / 5)
 anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:bytes"]
-openai = ["dep:async-openai", "dep:reqwest"]
+# eventsource-stream + bytes power the hand-rolled SSE parser that reads
+# DeepSeek's `reasoning_content` deltas (async-openai's typed chunks drop
+# unknown fields).
+openai = ["dep:async-openai", "dep:reqwest", "dep:eventsource-stream", "dep:bytes"]
 ollama = ["dep:ollama-rs"]
 
 # Adjacent capability gates

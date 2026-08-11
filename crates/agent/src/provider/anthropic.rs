@@ -38,13 +38,29 @@ pub struct AnthropicProvider {
     base_url: String,
     client: reqwest::Client,
     capabilities: ProviderCapabilities,
+    /// Maximum time between two consecutive SSE chunks before the stream
+    /// is declared dead. A provider that stalls mid-stream (hung gateway,
+    /// long silent reasoning phase) would otherwise pin the turn forever;
+    /// the timeout turns it into a retryable `TIMEOUT` so the query loop
+    /// backs off and retries. Defaults to [`DEFAULT_STREAM_IDLE_TIMEOUT`].
+    stream_idle_timeout: std::time::Duration,
 }
+
+/// Default maximum idle interval between two consecutive SSE chunks.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl AnthropicProvider {
     /// Construct with the given API key. Uses the default `api.anthropic.com`
     /// base URL.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self::with_client(api_key, super::default_http_client())
+    }
+
+    /// Set the maximum idle interval between two consecutive SSE chunks.
+    /// `Duration::ZERO` disables the watchdog.
+    pub fn with_stream_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
     }
 
     pub fn with_client(api_key: impl Into<String>, client: reqwest::Client) -> Self {
@@ -61,6 +77,7 @@ impl AnthropicProvider {
                 needs_placeholder_text_before_tool_use: false,
                 tool_result_images: true,
             },
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         }
     }
 
@@ -177,9 +194,10 @@ impl Provider for AnthropicProvider {
         let (tx, rx) = mpsc::unbounded::<Result<Event, AgentError>>();
 
         let stream_work = abort.activity().track_worker();
+        let idle_timeout = self.stream_idle_timeout;
         let parser = tokio::spawn(async move {
             let _work = stream_work;
-            parse_sse_into_events(bytes, tx, abort).await;
+            parse_sse_into_events(bytes, tx, abort, idle_timeout).await;
         });
 
         Ok(Box::new(TaskEventStream::new(
@@ -649,6 +667,7 @@ async fn parse_sse_into_events<S>(
     byte_stream: S,
     tx: mpsc::UnboundedSender<Result<Event, AgentError>>,
     abort: AbortController,
+    idle_timeout: std::time::Duration,
 ) where
     S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + Unpin + 'static,
 {
@@ -665,10 +684,25 @@ async fn parse_sse_into_events<S>(
     let mut truncated_tool_use: Option<(String, String, usize, String)> = None;
 
     loop {
+        // Idle watchdog: each iteration arms a fresh timer, so only a
+        // chunk-to-chunk gap longer than `idle_timeout` trips it. A stalled
+        // provider stream (hung gateway, silent extended-thinking phase)
+        // becomes a retryable TIMEOUT instead of pinning the turn forever.
+        // `Duration::ZERO` disables the watchdog.
+        let idle = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle);
         let item = tokio::select! {
             _ = abort.cancelled() => {
                 let _ = tx.unbounded_send(Err(AgentError::Aborted(
                     abort.reason().unwrap_or_else(|| "aborted".into()),
+                )));
+                return;
+            }
+            _ = &mut idle, if !idle_timeout.is_zero() => {
+                let secs = idle_timeout.as_secs();
+                let _ = tx.unbounded_send(Err(AgentError::provider(
+                    "anthropic",
+                    format!("stream idle timeout after {secs}s without data"),
                 )));
                 return;
             }
@@ -935,7 +969,13 @@ mod tests {
         let stream = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(sse))]);
 
         let (tx, mut rx) = mpsc::unbounded::<Result<Event, AgentError>>();
-        parse_sse_into_events(stream, tx, AbortController::default()).await;
+        parse_sse_into_events(
+            stream,
+            tx,
+            AbortController::default(),
+            std::time::Duration::ZERO,
+        )
+        .await;
 
         let mut err_msg = None;
         while let Some(item) = rx.next().await {
@@ -976,7 +1016,13 @@ mod tests {
         let stream = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(sse))]);
 
         let (tx, mut rx) = mpsc::unbounded::<Result<Event, AgentError>>();
-        parse_sse_into_events(stream, tx, AbortController::default()).await;
+        parse_sse_into_events(
+            stream,
+            tx,
+            AbortController::default(),
+            std::time::Duration::ZERO,
+        )
+        .await;
 
         let mut notice = None;
         let mut result = None;
@@ -1032,7 +1078,13 @@ mod tests {
         let stream = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(sse))]);
 
         let (tx, mut rx) = mpsc::unbounded::<Result<Event, AgentError>>();
-        parse_sse_into_events(stream, tx, AbortController::default()).await;
+        parse_sse_into_events(
+            stream,
+            tx,
+            AbortController::default(),
+            std::time::Duration::ZERO,
+        )
+        .await;
 
         let mut err_msg = None;
         while let Some(item) = rx.next().await {

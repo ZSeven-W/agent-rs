@@ -19,20 +19,17 @@
 
 use std::collections::HashMap;
 
-use async_openai::config::OpenAIConfig;
 use async_openai::types::chat::{
-    ChatCompletionMessageToolCall, ChatCompletionMessageToolCallChunk,
-    ChatCompletionMessageToolCalls, ChatCompletionNamedToolChoice,
+    ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls, ChatCompletionNamedToolChoice,
     ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
     ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
     ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestToolMessageArgs,
     ChatCompletionRequestUserMessageArgs, ChatCompletionRequestUserMessageContent,
     ChatCompletionRequestUserMessageContentPart, ChatCompletionStreamOptions, ChatCompletionTool,
     ChatCompletionToolChoiceOption, ChatCompletionTools, CreateChatCompletionRequest,
-    CreateChatCompletionRequestArgs, FinishReason, FunctionCall, FunctionName, FunctionObject,
-    ImageUrl, ReasoningEffort, ToolChoiceOptions,
+    CreateChatCompletionRequestArgs, FunctionCall, FunctionName, FunctionObject, ImageUrl,
+    ReasoningEffort, ToolChoiceOptions,
 };
-use async_openai::Client;
 use async_trait::async_trait;
 use futures::channel::mpsc;
 use futures::StreamExt;
@@ -65,6 +62,11 @@ pub struct OpenAiCompatConfig {
     pub base_url: String,
     pub dialect: OpenAiDialect,
     pub supports_images: bool,
+    /// Maximum time between two consecutive stream chunks before the
+    /// stream is declared dead. A provider that stalls mid-stream would
+    /// otherwise pin the turn forever; the timeout turns it into a
+    /// retryable `TIMEOUT`. `Duration::ZERO` disables the watchdog.
+    pub stream_idle_timeout: std::time::Duration,
 }
 
 impl OpenAiCompatConfig {
@@ -74,11 +76,19 @@ impl OpenAiCompatConfig {
             base_url: base_url.into(),
             dialect: OpenAiDialect::Standard,
             supports_images: false,
+            stream_idle_timeout: super::anthropic::DEFAULT_STREAM_IDLE_TIMEOUT,
         }
     }
 
     pub fn with_dialect(mut self, dialect: OpenAiDialect) -> Self {
         self.dialect = dialect;
+        self
+    }
+
+    /// Set the maximum idle interval between two consecutive stream
+    /// chunks. `Duration::ZERO` disables the watchdog.
+    pub fn with_stream_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.stream_idle_timeout = timeout;
         self
     }
 
@@ -131,27 +141,18 @@ impl OpenAiCompatProvider {
             capabilities: ProviderCapabilities {
                 supports_tool_use: true,
                 supports_prompt_caching: false,
-                // DeepSeek R1 emits `reasoning_content` separately on the
-                // delta, but `async-openai` 0.36 doesn't surface that
-                // field; until we hand-deserialize it via `byot`,
-                // thinking tokens are silently dropped — so don't claim
-                // support.
-                supports_thinking: false,
+                // The hand-rolled SSE parser reads DeepSeek's
+                // `reasoning_content` deltas and replays them as
+                // `reasoning_content` on tool-call turns (thinking-mode
+                // passback), so thinking is surfaced on dialects that
+                // emit it.
+                supports_thinking: matches!(dialect, OpenAiDialect::DeepSeek),
                 supports_images,
                 max_context_tokens: 128_000,
                 needs_placeholder_text_before_tool_use: false,
                 tool_result_images: false,
             },
         }
-    }
-
-    fn build_client(&self) -> Client<OpenAIConfig> {
-        let config = OpenAIConfig::new()
-            .with_api_key(self.config.api_key.clone())
-            .with_api_base(self.config.base_url.clone());
-        // Bounded connect/idle-read timeouts (shared policy with the
-        // Anthropic provider) so a black-holed endpoint can't hang a turn.
-        Client::with_config(config).with_http_client(super::default_http_client())
     }
 }
 
@@ -170,131 +171,59 @@ impl Provider for OpenAiCompatProvider {
         req: StreamRequest,
         abort: AbortController,
     ) -> Result<Box<dyn EventStream>, AgentError> {
-        let client = self.build_client();
-
         let request = build_chat_request(&req)?;
+        // async-openai's typed message types have no `reasoning_content`
+        // field, so the thinking passback is injected into the serialized
+        // body (DeepSeek thinking-mode rule: assistant tool-call turns must
+        // replay their reasoning_content or the chain context degrades).
+        let mut body = serde_json::to_value(&request).map_err(|e| {
+            AgentError::provider("openai-compat", format!("serialize request: {e}"))
+        })?;
+        inject_reasoning_passback(&mut body, &req.messages);
+
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let client = super::default_http_client();
 
         // Wrap request initiation in an abort select — without it, a hung
         // connection blocks past the user's cancel until transport timeouts.
-        let chat = client.chat();
-        let create = chat.create_stream(request);
-        let mut sse = tokio::select! {
+        let response = tokio::select! {
             biased;
             _ = abort.cancelled() => {
                 return Err(AgentError::Aborted("request cancelled".into()));
             }
-            r = create => {
-                r.map_err(|e| AgentError::provider("openai-compat", error_message(&e)))?
+            r = client.post(&url).bearer_auth(self.config.api_key.clone()).json(&body).send() => {
+                r.map_err(|e| AgentError::provider("openai-compat", format!("request failed: {e}")))?
             }
         };
 
+        if !response.status().is_success() {
+            // Keep the server's retry guidance in the (string) error so the
+            // retry loop can honor it (anthropic-provider parity).
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| format!(" retry-after={s}"))
+                .unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
+            return Err(AgentError::provider(
+                "openai-compat",
+                format!("HTTP {status}{retry_after}: {body}"),
+            ));
+        }
+
+        let bytes = response.bytes_stream();
         let (tx, rx) = mpsc::unbounded::<Result<Event, AgentError>>();
 
         let stream_work = abort.activity().track_worker();
+        let idle_timeout = self.config.stream_idle_timeout;
         let parser = tokio::spawn(async move {
             let _work = stream_work;
-            let mut tool_call_acc: HashMap<u32, ToolCallAccumulator> = HashMap::new();
-            let mut model: Option<String> = None;
-            let mut stop_reason: Option<String> = None;
-            let mut usage: Option<(u32, u32, u32)> = None; // (input, output, cache_read)
-
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = abort.cancelled() => {
-                        let _ = tx.unbounded_send(Err(AgentError::Aborted(
-                            abort.reason().unwrap_or_else(|| "aborted".into()),
-                        )));
-                        return;
-                    }
-                    item = sse.next() => {
-                        let Some(item) = item else { break };
-                        match item {
-                            Ok(response) => {
-                                if model.is_none() && !response.model.is_empty() {
-                                    model = Some(response.model.clone());
-                                }
-                                // Final chunk (choices empty) carries usage when
-                                // include_usage is set. cached_tokens is the
-                                // server-side prefix-cache hit (DeepSeek et al.).
-                                if let Some(u) = &response.usage {
-                                    let cached = u
-                                        .prompt_tokens_details
-                                        .as_ref()
-                                        .and_then(|d| d.cached_tokens)
-                                        .unwrap_or(0);
-                                    // Report input_tokens as the NON-cached
-                                    // (full-rate) prompt tokens, matching the
-                                    // Anthropic provider's convention where
-                                    // cache_read is separate. DeepSeek's
-                                    // prompt_tokens is the TOTAL, so subtract
-                                    // the cached portion — otherwise downstream
-                                    // cache% (cache/total) is inconsistent
-                                    // across providers.
-                                    let non_cached = u.prompt_tokens.saturating_sub(cached);
-                                    usage = Some((non_cached, u.completion_tokens, cached));
-                                }
-                                for choice in response.choices {
-                                    if let Some(content) = choice.delta.content {
-                                        if !content.is_empty() {
-                                            let _ = tx.unbounded_send(Ok(Event::TextDelta {
-                                                delta: content,
-                                            }));
-                                        }
-                                    }
-                                    if let Some(chunks) = choice.delta.tool_calls {
-                                        for chunk in chunks {
-                                            accumulate_tool_call(&mut tool_call_acc, chunk);
-                                        }
-                                    }
-                                    if let Some(finish) = choice.finish_reason {
-                                        stop_reason = Some(finish_reason_str(finish).to_string());
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx.unbounded_send(Err(AgentError::provider(
-                                    "openai-compat",
-                                    error_message(&e),
-                                )));
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Emit accumulated tool calls in their delivery order.
-            let mut tool_indices: Vec<u32> = tool_call_acc.keys().copied().collect();
-            tool_indices.sort();
-            for idx in tool_indices {
-                if let Some(acc) = tool_call_acc.remove(&idx) {
-                    if let Some(event) = acc.into_event() {
-                        if tx.unbounded_send(Ok(event)).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // Emit token usage (with prompt-cache hits) ahead of the result.
-            if let Some((input_tokens, output_tokens, cache_read)) = usage {
-                let _ = tx.unbounded_send(Ok(Event::Usage {
-                    input_tokens,
-                    output_tokens,
-                    cache_read,
-                    cache_create: 0,
-                }));
-            }
-
-            // Emit the terminal Result event.
-            let _ = tx.unbounded_send(Ok(Event::Result {
-                data: ResultData {
-                    stop_reason,
-                    model,
-                    metadata: Default::default(),
-                },
-            }));
+            parse_sse_into_events(bytes, tx, abort, idle_timeout).await;
         });
 
         Ok(Box::new(TaskEventStream::new(
@@ -303,6 +232,247 @@ impl Provider for OpenAiCompatProvider {
             "openai-compatible stream parser",
         )))
     }
+}
+
+/// DeepSeek thinking-mode passback: assistant tool-call turns must replay
+/// their `reasoning_content` on the wire (guides/thinking_mode.mdx), or the
+/// provider's context for the chain is inconsistent. async-openai 0.36's
+/// typed assistant message has no such field, so it is injected into the
+/// serialized body: each assistant wire message with `tool_calls` picks up
+/// the `reasoning_content` of its original `Thinking` block. Plain turns
+/// skip it (the provider ignores it there anyway — saves tokens).
+fn inject_reasoning_passback(body: &mut serde_json::Value, messages: &[Message]) {
+    let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    let mut assistant_nth = 0usize;
+    for original in messages {
+        if !matches!(original, Message::Assistant { .. }) {
+            continue;
+        }
+        // The nth assistant wire message corresponds to this original
+        // (render_messages preserves order; only user messages expand).
+        let mut wire_idx = None;
+        let mut seen = 0usize;
+        for (i, m) in msgs.iter().enumerate() {
+            if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                if seen == assistant_nth {
+                    wire_idx = Some(i);
+                    break;
+                }
+                seen += 1;
+            }
+        }
+        assistant_nth += 1;
+        let Some(i) = wire_idx else { continue };
+        let has_tool_calls = msgs[i]
+            .get("tool_calls")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        if !has_tool_calls {
+            continue;
+        }
+        let thinking: String = match original {
+            Message::Assistant { content, .. } => content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Thinking { thinking, .. } => Some(thinking.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => String::new(),
+        };
+        if !thinking.is_empty() {
+            if let Some(obj) = msgs[i].as_object_mut() {
+                obj.insert("reasoning_content".into(), serde_json::json!(thinking));
+            }
+        }
+    }
+}
+
+/// Hand-rolled Chat Completions SSE parser. Unlike async-openai's typed
+/// chunks (which drop unknown fields), this reads raw JSON so DeepSeek's
+/// `reasoning_content` deltas surface as `Event::Thinking`, and it carries
+/// an idle watchdog over chunk gaps.
+async fn parse_sse_into_events<S>(
+    byte_stream: S,
+    tx: mpsc::UnboundedSender<Result<Event, AgentError>>,
+    abort: AbortController,
+    idle_timeout: std::time::Duration,
+) where
+    S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + Unpin + 'static,
+{
+    use eventsource_stream::Eventsource as _;
+
+    let mut sse = byte_stream.eventsource();
+    let mut tool_call_acc: HashMap<u32, ToolCallAccumulator> = HashMap::new();
+    let mut model: Option<String> = None;
+    let mut stop_reason: Option<String> = None;
+    let mut usage: Option<(u32, u32, u32)> = None; // (input, output, cache_read)
+    let done = "[DONE]";
+
+    loop {
+        // Idle watchdog: a fresh timer per iteration, so only a
+        // chunk-to-chunk gap longer than `idle_timeout` trips it.
+        let idle = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle);
+        let item = tokio::select! {
+            biased;
+            _ = abort.cancelled() => {
+                let _ = tx.unbounded_send(Err(AgentError::Aborted(
+                    abort.reason().unwrap_or_else(|| "aborted".into()),
+                )));
+                return;
+            }
+            _ = &mut idle, if !idle_timeout.is_zero() => {
+                let secs = idle_timeout.as_secs();
+                let _ = tx.unbounded_send(Err(AgentError::provider(
+                    "openai-compat",
+                    format!("stream idle timeout after {secs}s without data"),
+                )));
+                return;
+            }
+            item = sse.next() => item,
+        };
+
+        let Some(item) = item else { break };
+        let raw = match item {
+            Ok(e) => e,
+            Err(err) => {
+                let _ = tx.unbounded_send(Err(AgentError::provider(
+                    "openai-compat",
+                    format!("SSE error: {err}"),
+                )));
+                return;
+            }
+        };
+        let data = raw.data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == done {
+            break;
+        }
+
+        let chunk: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = tx.unbounded_send(Err(AgentError::provider(
+                    "openai-compat",
+                    format!("SSE parse error: {err} (data: {data})"),
+                )));
+                return;
+            }
+        };
+
+        if let Some(m) = chunk.get("model").and_then(|v| v.as_str()) {
+            if model.is_none() && !m.is_empty() {
+                model = Some(m.to_string());
+            }
+        }
+        // Final chunk (choices empty) carries usage when include_usage is
+        // set. cached_tokens is the server-side prefix-cache hit (DeepSeek
+        // et al.); report input_tokens as the NON-cached (full-rate) prompt
+        // tokens, matching the Anthropic provider's convention where
+        // cache_read is separate.
+        if let Some(u) = chunk.get("usage") {
+            let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cached = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let completion = u
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            usage = Some((
+                prompt_tokens.saturating_sub(cached) as u32,
+                completion as u32,
+                cached as u32,
+            ));
+        }
+        if let Some(choices) = chunk.get("choices").and_then(|v| v.as_array()) {
+            for choice in choices {
+                let delta = choice.get("delta");
+                // Reasoning first: thinking mode interleaves it before text.
+                if let Some(reasoning) = delta
+                    .and_then(|d| d.get("reasoning_content"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !reasoning.is_empty() {
+                        let _ = tx.unbounded_send(Ok(Event::Thinking {
+                            delta: reasoning.to_string(),
+                        }));
+                    }
+                }
+                if let Some(content) = delta
+                    .and_then(|d| d.get("content"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !content.is_empty() {
+                        let _ = tx.unbounded_send(Ok(Event::TextDelta {
+                            delta: content.to_string(),
+                        }));
+                    }
+                }
+                if let Some(calls) = delta
+                    .and_then(|d| d.get("tool_calls"))
+                    .and_then(|v| v.as_array())
+                {
+                    for call in calls {
+                        let index = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let id = call.get("id").and_then(|v| v.as_str());
+                        let name = call
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str());
+                        let args = call
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        accumulate_tool_call_raw(&mut tool_call_acc, index, id, name, args);
+                    }
+                }
+                if let Some(finish) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                    stop_reason = Some(finish.to_string());
+                }
+            }
+        }
+    }
+
+    // Emit accumulated tool calls in their delivery order.
+    let mut tool_indices: Vec<u32> = tool_call_acc.keys().copied().collect();
+    tool_indices.sort();
+    for idx in tool_indices {
+        if let Some(acc) = tool_call_acc.remove(&idx) {
+            if let Some(event) = acc.into_event() {
+                if tx.unbounded_send(Ok(event)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Emit token usage (with prompt-cache hits) ahead of the result.
+    if let Some((input_tokens, output_tokens, cache_read)) = usage {
+        let _ = tx.unbounded_send(Ok(Event::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read,
+            cache_create: 0,
+        }));
+    }
+
+    // Emit the terminal Result event.
+    let _ = tx.unbounded_send(Ok(Event::Result {
+        data: ResultData {
+            stop_reason,
+            model,
+            metadata: Default::default(),
+        },
+    }));
 }
 
 #[derive(Debug, Default)]
@@ -326,34 +496,23 @@ impl ToolCallAccumulator {
     }
 }
 
-/// Error text with a leading `HTTP <code>` when the underlying transport
-/// exposes a status — the driver's retry classifier works from a real
-/// code instead of substring guessing (async-openai's `ApiError` drops
-/// the HTTP status entirely; only the Reqwest variant still carries it).
-fn error_message(e: &async_openai::error::OpenAIError) -> String {
-    if let async_openai::error::OpenAIError::Reqwest(re) = e {
-        if let Some(status) = re.status() {
-            return format!("HTTP {status}: {re}");
-        }
-    }
-    e.to_string()
-}
-
-fn accumulate_tool_call(
+/// Accumulate one raw (JSON-parsed) tool-call delta fragment.
+fn accumulate_tool_call_raw(
     acc: &mut HashMap<u32, ToolCallAccumulator>,
-    chunk: ChatCompletionMessageToolCallChunk,
+    index: u32,
+    id: Option<&str>,
+    name: Option<&str>,
+    arguments: &str,
 ) {
-    let entry = acc.entry(chunk.index).or_default();
-    if let Some(id) = chunk.id {
-        entry.id = Some(id);
+    let entry = acc.entry(index).or_default();
+    if let Some(id) = id {
+        entry.id = Some(id.to_string());
     }
-    if let Some(function) = chunk.function {
-        if let Some(name) = function.name {
-            entry.name = Some(name);
-        }
-        if let Some(args) = function.arguments {
-            entry.arguments.push_str(&args);
-        }
+    if let Some(name) = name {
+        entry.name = Some(name.to_string());
+    }
+    if !arguments.is_empty() {
+        entry.arguments.push_str(arguments);
     }
 }
 
@@ -662,16 +821,6 @@ fn image_source_to_openai_url(source: &crate::message::ImageSource) -> Option<St
     }
 }
 
-fn finish_reason_str(reason: FinishReason) -> &'static str {
-    match reason {
-        FinishReason::Stop => "stop",
-        FinishReason::Length => "length",
-        FinishReason::ToolCalls => "tool_calls",
-        FinishReason::ContentFilter => "content_filter",
-        FinishReason::FunctionCall => "function_call",
-    }
-}
-
 fn content_to_plain_text(blocks: &[ContentBlock]) -> String {
     let mut buf = String::new();
     for block in blocks {
@@ -752,10 +901,9 @@ mod tests {
     #[test]
     fn capabilities_advertise_tool_use() {
         // tools are wired into the request builder via render_tools,
-        // so supports_tool_use is on. supports_thinking stays off
-        // because async-openai 0.36 doesn't surface DeepSeek's
-        // `reasoning_content` field — flipping that on before the code
-        // path exists would mislead capability-gated callers.
+        // so supports_tool_use is on. The DeepSeek dialect advertises
+        // thinking now that the hand-rolled SSE parser surfaces
+        // `reasoning_content`; the standard dialect stays off.
         let p = OpenAiCompatProvider::new(OpenAiCompatConfig::openai("k"));
         assert!(p.capabilities().supports_tool_use);
         assert!(!p.capabilities().supports_thinking);
@@ -765,7 +913,7 @@ mod tests {
         assert!(p.capabilities().supports_images);
         let p = OpenAiCompatProvider::new(OpenAiCompatConfig::deepseek("k"));
         assert!(p.capabilities().supports_tool_use);
-        assert!(!p.capabilities().supports_thinking);
+        assert!(p.capabilities().supports_thinking);
     }
 
     #[test]
@@ -849,18 +997,53 @@ mod tests {
     }
 
     #[test]
-    fn finish_reason_string_mapping() {
-        assert_eq!(finish_reason_str(FinishReason::Stop), "stop");
-        assert_eq!(finish_reason_str(FinishReason::Length), "length");
-        assert_eq!(finish_reason_str(FinishReason::ToolCalls), "tool_calls");
+    fn inject_reasoning_passback_on_tool_call_turns() {
+        // DeepSeek thinking-mode rule: assistant messages carrying
+        // tool_calls replay their reasoning_content; plain turns do not.
+        let original = vec![
+            Message::User {
+                header: Header::new(),
+                content: vec![ContentBlock::Text { text: "go".into() }],
+            },
+            Message::Assistant {
+                header: Header::new(),
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "let me compute".into(),
+                        signature: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "tu_1".into(),
+                        name: "calc".into(),
+                        input: serde_json::json!({"a": 1}),
+                    },
+                ],
+            },
+        ];
+        let mut body = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "tu_1"}]}
+            ]
+        });
+        inject_reasoning_passback(&mut body, &original);
         assert_eq!(
-            finish_reason_str(FinishReason::ContentFilter),
-            "content_filter"
+            body["messages"][1]["reasoning_content"],
+            serde_json::json!("let me compute")
         );
-        assert_eq!(
-            finish_reason_str(FinishReason::FunctionCall),
-            "function_call"
-        );
+        // A plain assistant turn (no tool_calls) stays untouched.
+        let plain = vec![Message::Assistant {
+            header: Header::new(),
+            content: vec![ContentBlock::Thinking {
+                thinking: "hmm".into(),
+                signature: None,
+            }],
+        }];
+        let mut body = serde_json::json!({
+            "messages": [{"role": "assistant", "content": "answer"}]
+        });
+        inject_reasoning_passback(&mut body, &plain);
+        assert!(body["messages"][0].get("reasoning_content").is_none());
     }
 
     #[test]
@@ -1089,30 +1272,8 @@ mod tests {
     #[test]
     fn tool_call_accumulator_assembles_streamed_chunks() {
         let mut acc = HashMap::new();
-        accumulate_tool_call(
-            &mut acc,
-            ChatCompletionMessageToolCallChunk {
-                index: 0,
-                id: Some("call_1".into()),
-                r#type: Some(async_openai::types::chat::FunctionType::Function),
-                function: Some(async_openai::types::chat::FunctionCallStream {
-                    name: Some("calc".into()),
-                    arguments: Some("{\"a\":".into()),
-                }),
-            },
-        );
-        accumulate_tool_call(
-            &mut acc,
-            ChatCompletionMessageToolCallChunk {
-                index: 0,
-                id: None,
-                r#type: None,
-                function: Some(async_openai::types::chat::FunctionCallStream {
-                    name: None,
-                    arguments: Some("1}".into()),
-                }),
-            },
-        );
+        accumulate_tool_call_raw(&mut acc, 0, Some("call_1"), Some("calc"), "{\"a\":");
+        accumulate_tool_call_raw(&mut acc, 0, None, None, "1}");
         let event = acc.remove(&0).unwrap().into_event().unwrap();
         match event {
             Event::ToolUse { id, name, input } => {
