@@ -690,11 +690,9 @@ mod tests {
         {
             let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero()))
                 .unwrap_or_default();
-            let zombie = stat
-                .rsplit_once(')')
+            stat.rsplit_once(')')
                 .and_then(|(_, rest)| rest.split_whitespace().next())
-                == Some("Z");
-            return zombie;
+                == Some("Z")
         }
         #[cfg(not(target_os = "linux"))]
         false
