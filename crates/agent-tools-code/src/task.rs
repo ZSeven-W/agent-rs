@@ -553,6 +553,14 @@ mod tests {
             _abort: AbortController,
         ) -> Result<Box<dyn EventStream>, AgentError> {
             let mut events: Vec<Result<AgentEvent, AgentError>> = Vec::new();
+            // Emit a text delta so the query loop does not classify this
+            // response as an empty completion and re-sample it (the loop
+            // retries bare `stop` responses once — DeepSeek occasionally
+            // emits one). Without it the usage frames below would be
+            // delivered twice and the peak math would double-count.
+            events.push(Ok(AgentEvent::TextDelta {
+                delta: "stub reply".into(),
+            }));
             for (i, o) in &self.frames {
                 events.push(Ok(AgentEvent::Usage {
                     input_tokens: *i,

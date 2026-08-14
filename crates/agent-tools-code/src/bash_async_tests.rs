@@ -7,6 +7,18 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use tempfile::TempDir;
 
+/// Direct `kill` probe — `/bin/kill` exit codes are unreliable across
+/// platforms for negative pid-group spellings, so tests exercise the
+/// same syscall the production cleanup uses.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    #[allow(unsafe_code)]
+    // SAFETY: signal 0 is a probe — it is never delivered.
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+    }
+}
+
 fn ctx() -> ToolUseContext {
     ToolUseContext {
         cwd: std::env::current_dir().unwrap(),
@@ -55,14 +67,7 @@ async fn wait_for_pid(path: &Path) -> u32 {
 #[cfg(unix)]
 async fn assert_process_stopped(pid: u32) {
     for _ in 0..100 {
-        let alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !alive {
+        if !process_alive(pid) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

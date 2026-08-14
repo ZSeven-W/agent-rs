@@ -613,13 +613,23 @@ fn kill_process_tree(pid: Option<u32>) -> bool {
         .args(["/F", "/T", "/PID", &pid])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
     {
-        Ok(s) if s.success() => true,
-        Ok(s) => {
-            tracing::debug!(pid, status = ?s, "taskkill /T returned non-zero");
-            false
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            // A normally-finished leader is already gone when the guard
+            // runs: taskkill reports "process could not be found". That
+            // means nothing is left to kill — the exit proof the guard
+            // wants — as opposed to a live tree taskkill failed to
+            // terminate.
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            let already_gone =
+                stderr.contains("could not be found") || stderr.contains("not found");
+            if !already_gone {
+                tracing::debug!(pid, status = ?out.status, "taskkill /T returned non-zero");
+            }
+            already_gone
         }
         Err(e) => {
             tracing::debug!(pid, error = %e, "taskkill /T spawn failed");

@@ -5,6 +5,29 @@ use std::path::Path;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
+/// Direct `kill` probe/kill — the `/bin/kill` binary's exit codes for
+/// negative pid-group spellings are unreliable across platforms, so
+/// tests exercise the same syscall the production code uses.
+#[cfg(unix)]
+fn test_signal(pid: u32, signal: i32) -> bool {
+    #[allow(unsafe_code)]
+    // SAFETY: `kill` with a valid pid and signal number is safe; the
+    // boolean return is used only for liveness reporting.
+    unsafe {
+        libc::kill(pid as i32, signal) == 0
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    test_signal(pid, 0)
+}
+
+#[cfg(unix)]
+fn kill_process(pid: u32) {
+    let _ = test_signal(pid, libc::SIGKILL);
+}
+
 #[test]
 fn long_running_commands_get_a_forgiving_default() {
     // Network/build commands get the longer default...
@@ -265,7 +288,7 @@ async fn hard_dropped_bash_marks_cleanup_unresolved_and_kills_group() {
     let pid = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Ok(raw) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pid) = raw.trim().parse::<i32>() {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
                     break pid;
                 }
             }
@@ -280,17 +303,12 @@ async fn hard_dropped_bash_marks_cleanup_unresolved_and_kills_group() {
     assert!(activity.unresolved_external_work());
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let group = format!("-{pid}");
-            let alive = std::process::Command::new("/bin/kill")
-                .args(["-0", &group])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success());
-            if !alive {
-                break;
+            match crate::process::process_group_state(pid) {
+                Ok(crate::process::ProcessGroupState::Gone) | Err(_) => break,
+                Ok(crate::process::ProcessGroupState::Alive) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -418,10 +436,7 @@ async fn bash_kills_background_descendant_after_success() {
     impl Drop for ProcessCleanup {
         fn drop(&mut self) {
             if self.armed {
-                let _ = std::process::Command::new("/bin/kill")
-                    .arg("-9")
-                    .arg(self.pid.to_string())
-                    .status();
+                kill_process(self.pid);
             }
         }
     }
@@ -447,14 +462,7 @@ async fn bash_kills_background_descendant_after_success() {
     let mut cleanup = ProcessCleanup { pid, armed: true };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let alive = std::process::Command::new("/bin/kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !alive {
+        if !process_alive(pid) {
             cleanup.armed = false;
             break;
         }

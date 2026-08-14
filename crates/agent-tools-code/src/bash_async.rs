@@ -143,13 +143,10 @@ impl Drop for ProcessTreeGuard {
 #[cfg(unix)]
 fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid else { return };
-    let group = format!("-{pid}");
-    let _ = std::process::Command::new("/bin/kill")
-        .args(["-KILL", &group])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // Direct killpg — shelling out to `/bin/kill -<pgid>` parses
+    // inconsistently across kill implementations, so a group kill that
+    // works on one machine silently no-ops on another.
+    let _ = crate::process::kill_process_group(pid);
 }
 
 #[cfg(windows)]
