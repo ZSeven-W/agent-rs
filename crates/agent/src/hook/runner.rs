@@ -330,7 +330,7 @@ fn script_group_exit_observable(pid: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        return !group_has_live_member(pid);
+        !group_has_live_member(pid)
     }
     #[cfg(not(target_os = "linux"))]
     false
