@@ -21,21 +21,21 @@ pub(crate) fn detach_from_controlling_tty(cmd: &mut tokio::process::Command) {
 #[cfg(all(not(unix), any(feature = "shell", feature = "bash-async")))]
 pub(crate) fn detach_from_controlling_tty(_cmd: &mut tokio::process::Command) {}
 
-#[cfg(all(unix, feature = "shell"))]
+#[cfg(all(unix, any(feature = "shell", feature = "bash-async")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessGroupState {
     Alive,
     Gone,
 }
 
-#[cfg(all(unix, feature = "shell"))]
+#[cfg(all(unix, any(feature = "shell", feature = "bash-async")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProcessGroupSignal {
     Delivered,
     AlreadyGone,
 }
 
-#[cfg(all(unix, feature = "shell"))]
+#[cfg(all(unix, any(feature = "shell", feature = "bash-async")))]
 #[allow(unsafe_code)]
 pub(crate) fn kill_process_group(pid: u32) -> std::io::Result<ProcessGroupSignal> {
     let pid = i32::try_from(pid)
@@ -51,7 +51,7 @@ pub(crate) fn kill_process_group(pid: u32) -> std::io::Result<ProcessGroupSignal
     }
 }
 
-#[cfg(all(unix, feature = "shell"))]
+#[cfg(all(unix, any(feature = "shell", feature = "bash-async")))]
 #[allow(unsafe_code)]
 pub(crate) fn process_group_state(pid: u32) -> std::io::Result<ProcessGroupState> {
     let pid = i32::try_from(pid)
