@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+#[cfg(unix)]
+use rustix::process::{kill_process_group, test_kill_process_group, Pid, Signal};
+
 use super::event::HookEvent;
 use crate::abort::AbortController;
 use crate::error::AgentError;
@@ -210,7 +213,7 @@ impl ScriptProcessGuard {
             let Some(pid) = self.pid else {
                 return false;
             };
-            return signal_process_group(pid, "KILL");
+            return signal_process_group(pid, Signal::KILL);
         }
 
         #[cfg(windows)]
@@ -252,13 +255,13 @@ impl Drop for ScriptProcessGuard {
 async fn terminate_script_group(pid: Option<u32>, child: &mut tokio::process::Child) -> bool {
     #[cfg(unix)]
     if let Some(pid) = pid {
-        let term_succeeded = signal_process_group(pid, "TERM");
+        let term_succeeded = signal_process_group(pid, Signal::TERM);
         let mut direct_child_reaped = matches!(
             tokio::time::timeout(SCRIPT_KILL_GRACE, child.wait()).await,
             Ok(Ok(_))
         );
         // The direct child exiting does not prove its descendants exited.
-        let kill_succeeded = signal_process_group(pid, "KILL");
+        let kill_succeeded = signal_process_group(pid, Signal::KILL);
         if !direct_child_reaped {
             direct_child_reaped = matches!(
                 tokio::time::timeout(SCRIPT_KILL_GRACE, child.wait()).await,
@@ -289,28 +292,118 @@ async fn terminate_script_group(pid: Option<u32>, child: &mut tokio::process::Ch
     false
 }
 
+/// Deliver `signal` to the whole process group rooted at `pid`.
+///
+/// A direct `killpg` syscall. Shelling out to `/bin/kill -s SIG -<pgid>`
+/// is deliberately avoided: the negative pid-group spelling parses
+/// inconsistently (or not at all) across kill implementations, so a
+/// group kill that works on one CI image silently no-ops on another.
 #[cfg(unix)]
-fn signal_process_group(pid: u32, signal: &str) -> bool {
-    let group = format!("-{pid}");
-    std::process::Command::new("/bin/kill")
-        .args(["-s", signal, &group])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+fn signal_process_group(pid: u32, signal: Signal) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = Pid::from_raw(pid) else {
+        return false;
+    };
+    kill_process_group(pid, signal).is_ok()
 }
 
+/// Whether the process group `pid` has observably exited.
+///
+/// `killpg(pid, 0)` still reports a group alive while it contains
+/// zombies — and a container init that never reaps orphans can keep a
+/// zombie around indefinitely. A zombie is dead (SIGKILL cannot be
+/// blocked or ignored), so on Linux we additionally scan `/proc` and
+/// treat a group whose remaining members are all zombies as gone.
+#[cfg(unix)]
+fn script_group_exit_observable(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = Pid::from_raw(pid) else {
+        return false;
+    };
+    if test_kill_process_group(pid).is_err() {
+        // ESRCH: the group no longer exists.
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return !group_has_live_member(pid);
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Linux-only: whether any non-zombie process remains in process group
+/// `pid`. `/proc/<pid>/stat` records the group of every process; a `Z`
+/// state means the process has exited and is only waiting to be reaped.
+#[cfg(target_os = "linux")]
+fn group_has_live_member(pid: Pid) -> bool {
+    let target = pid.as_raw_nonzero().get();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        // /proc unreadable — be conservative: assume someone is alive.
+        return true;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // stat layout: `pid (comm) state ppid pgrp ...`. `comm` may
+        // contain spaces, so parse from after the closing paren.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        let _ = fields.next(); // ppid
+        let Some(pgrp) = fields.next() else {
+            continue;
+        };
+        let Ok(pgrp) = pgrp.parse::<i32>() else {
+            continue;
+        };
+        if pgrp != target {
+            continue;
+        }
+        if state != "Z" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Best-effort Windows descendant cleanup. `taskkill /T` walks and
+/// terminates the tree; when the leader has already exited, taskkill
+/// reports "could not be found" — nothing left to kill, which IS the
+/// exit proof the guard wants.
 #[cfg(windows)]
 fn taskkill_process_tree(pid: u32) -> bool {
     let pid = pid.to_string();
-    std::process::Command::new("taskkill")
+    match std::process::Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            stderr.contains("could not be found") || stderr.contains("not found")
+        }
+        Err(_) => false,
+    }
 }
 
 async fn wait_for_script_group_exit(pid: Option<u32>, signal_succeeded: bool) -> bool {
@@ -322,19 +415,13 @@ async fn wait_for_script_group_exit(pid: Option<u32>, signal_succeeded: bool) ->
         };
         let deadline = tokio::time::Instant::now() + SCRIPT_KILL_GRACE;
         loop {
-            let group = format!("-{pid}");
-            match std::process::Command::new("/bin/kill")
-                .args(["-0", &group])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                Ok(status) if !status.success() => return true,
-                Err(_) => return false,
-                Ok(_) if tokio::time::Instant::now() >= deadline => return false,
-                Ok(_) => tokio::time::sleep(SCRIPT_GROUP_POLL).await,
+            if script_group_exit_observable(pid) {
+                return true;
             }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(SCRIPT_GROUP_POLL).await;
         }
     }
 
@@ -588,18 +675,35 @@ mod tests {
         .expect("hook did not start")
     }
 
+    /// A process is gone when the kill-probe reports ESRCH — or, on
+    /// Linux, when `/proc` shows it as a zombie (dead but not yet
+    /// reaped by an init that may never reap in containers).
+    #[cfg(unix)]
+    fn process_observably_gone(pid: i32) -> bool {
+        let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+            return true;
+        };
+        if rustix::process::test_kill_process(pid).is_err() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero()))
+                .unwrap_or_default();
+            let zombie = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                == Some("Z");
+            return zombie;
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     #[cfg(unix)]
     async fn assert_process_gone(pid: i32) {
         tokio::time::timeout(Duration::from_secs(3), async move {
-            loop {
-                let status = std::process::Command::new("/bin/kill")
-                    .args(["-0", &pid.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                if !status.is_ok_and(|status| status.success()) {
-                    break;
-                }
+            while !process_observably_gone(pid) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })

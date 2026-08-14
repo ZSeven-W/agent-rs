@@ -92,6 +92,16 @@ assert_fs = { workspace = true }
 agent-tools-code = { path = "../agent-tools-code", version = "0.1.0" }
 futures = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Direct process-group signalling for script-hook cleanup. Shelling out
+# to `/bin/kill -s SIG -<pgid>` parses differently (or not at all)
+# across kill implementations — some exit non-zero after delivering,
+# some exit 0 without delivering — so a group kill that works on one
+# machine silently no-ops on another. The syscall is the one
+# deterministic spelling. Already in the tree (tempfile/fs4/notify), so
+# this adds no new transitive weight.
+rustix = { version = "1", features = ["process"] }
+
 [[example]]
 name = "anthropic_basic"
 required-features = ["anthropic"]
