@@ -76,7 +76,7 @@ impl OpenAiCompatConfig {
             base_url: base_url.into(),
             dialect: OpenAiDialect::Standard,
             supports_images: false,
-            stream_idle_timeout: super::anthropic::DEFAULT_STREAM_IDLE_TIMEOUT,
+            stream_idle_timeout: super::DEFAULT_STREAM_IDLE_TIMEOUT,
         }
     }
 

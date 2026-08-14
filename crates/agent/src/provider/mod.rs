@@ -37,6 +37,14 @@ pub use types::{
     ToolDefinitionError,
 };
 
+/// Default maximum idle interval between two consecutive stream chunks.
+///
+/// A provider that stalls mid-stream (hung gateway, long silent reasoning
+/// phase) would otherwise pin the turn forever; the idle watchdog turns it
+/// into a retryable `TIMEOUT`. Shared by every streaming provider so the
+/// `openai` and `anthropic` features do not need each other to build.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Shared HTTP client for streaming providers: bounded connect + idle-read
 /// timeouts so a black-holed endpoint can't hang a turn forever, while
 /// leaving the TOTAL request unbounded (SSE streams legitimately run for

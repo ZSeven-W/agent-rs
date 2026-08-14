@@ -47,7 +47,7 @@ pub struct AnthropicProvider {
 }
 
 /// Default maximum idle interval between two consecutive SSE chunks.
-pub const DEFAULT_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+pub use super::DEFAULT_STREAM_IDLE_TIMEOUT;
 
 impl AnthropicProvider {
     /// Construct with the given API key. Uses the default `api.anthropic.com`
